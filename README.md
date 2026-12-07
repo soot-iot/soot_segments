@@ -9,6 +9,8 @@ Segments roll up [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry)
 streams, but the library only needs the stream's name: it has no
 compile-time or runtime dependency on `soot_telemetry`, `soot_core` or
 `ash_pki`, and none on a ClickHouse client. It stops at producing SQL.
+(`soot_telemetry` is a test dependency, for the ClickHouse tests;
+`ash_pki` a dev/test one, for the credo check the soot-iot repos share.)
 Targets Elixir 1.20 / OTP 29 (`~> 1.18` in `mix.exs`).
 
 ## DSL

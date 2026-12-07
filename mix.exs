@@ -77,6 +77,9 @@ defmodule SootSegments.MixProject do
       {:jason, "~> 1.4"},
 
       # Dev / test
+      # Only for `AshPki.Credo.NoAuthorizeFalse`, the credo check the
+      # soot-iot repos share. Nothing in lib calls into ash_pki.
+      {:ash_pki, github: "soot-iot/ash_pki", branch: "main", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: [:dev], runtime: false},

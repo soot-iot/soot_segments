@@ -97,6 +97,9 @@ the project adheres to semantic versioning.
   in the library used them. `soot_telemetry` is a test-only dependency:
   the integration tests build their source tables with its DDL
   generator. An application that uses both lists both.
+- The copied `priv/credo/checks/no_authorize_false.ex` is gone; the repo
+  uses `AshPki.Credo.NoAuthorizeFalse`, which ships with `ash_pki` (now
+  a dev/test dependency for that purpose only).
 - The segment `filter` / `raw_where` is applied in a subquery over the
   source table, so a predicate on a column that is also a dimension sees
   the source value.
