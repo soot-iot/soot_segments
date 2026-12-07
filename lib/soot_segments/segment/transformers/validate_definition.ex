@@ -141,7 +141,7 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
   defp names(dimensions, metrics) do
     dimension_names = Enum.map(dimensions, & &1.name)
     metric_names = Enum.map(metrics, & &1.name)
-    state_columns = Enum.map(metric_names, &:"#{&1}_state")
+    taken = Enum.flat_map(metric_names, &["#{&1}", "#{&1}_state"])
 
     [
       duplicates(dimension_names, "dimension", [:segment, :dimensions]),
@@ -149,7 +149,7 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
       reserved(dimension_names, "dimension", [:segment, :dimensions]),
       reserved(metric_names, "metric", [:segment, :metrics]),
       Enum.map(dimension_names, fn name ->
-        if name in metric_names or name in state_columns do
+        if Atom.to_string(name) in taken do
           {:error,
            "dimension #{inspect(name)} collides with a metric name or a metric's " <>
              "`<name>_state` column", [:segment, :dimensions, name]}
