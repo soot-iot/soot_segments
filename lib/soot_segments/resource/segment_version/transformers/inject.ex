@@ -31,6 +31,9 @@ defmodule SootSegments.Resource.SegmentVersion.Transformers.Inject do
     with {:ok, dsl_state} <- ensure_uuid_primary_key(dsl_state),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :segment_name, :atom,
+             # Stored as text by database-backed data layers; must load
+             # even when the segment module is not loaded or is gone.
+             constraints: [unsafe_to_atom?: true],
              allow_nil?: false,
              public?: true
            ),

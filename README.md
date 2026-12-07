@@ -164,10 +164,20 @@ config :soot_segments,
 ```
 
 `mix igniter.install soot_segments` (or `mix soot_segments.install`)
-does that: it composes `ash_postgres.install`, generates the two
-AshPostgres-backed modules, registers them and `SootSegments.Domain` in
-`config/config.exs`, and adds the formatter import. Follow it with
-`mix ash.codegen` and `mix ash.setup`.
+does that. It composes `ash_postgres.install`; generates the two
+AshPostgres-backed modules and registers them under
+`config :soot_segments`; generates `<App>.SootSegmentsResources`, a
+domain that only lists them (`mix ash.codegen` writes migrations for
+resources a configured domain lists, and `SootSegments.Domain`, which
+they belong to, cannot list your application's modules); adds both
+domains to `:ash_domains`; adds the formatter import; and adds
+`:simple_sat` unless the project already has a SAT solver, which Ash
+needs to evaluate policies. Follow it with `mix ash.codegen` and
+`mix ash.setup`.
+
+Segment and stream names are atoms in Elixir and text in Postgres. They
+are read back with `String.to_atom/1`, so a row still loads when the
+segment module that named it is not loaded or has been deleted.
 
 Policies come from the `SootSegments.DefaultPolicies` fragment, used by
 the defaults and the generated modules alike: every action is open to

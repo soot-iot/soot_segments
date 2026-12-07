@@ -8,6 +8,12 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
 
   @statuses [:active, :paused, :retired]
 
+  # A database-backed data layer stores atoms as text. Reading a row back
+  # must not depend on the segment module that named it being loaded (or
+  # still existing), so these load with `String.to_atom/1`. Only the
+  # registry and admins can write the rows the names come from.
+  @stored_name [unsafe_to_atom?: true]
+
   @impl true
   def before?(Ash.Resource.Transformers.CachePrimaryKey), do: true
   def before?(_), do: false
@@ -31,16 +37,19 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
     with {:ok, dsl_state} <- ensure_uuid_primary_key(dsl_state),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :name, :atom,
+             constraints: @stored_name,
              allow_nil?: false,
              public?: true
            ),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :source_stream, :atom,
+             constraints: @stored_name,
              allow_nil?: false,
              public?: true
            ),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :granularity, :atom,
+             constraints: [one_of: SootSegments.Segment.granularities()],
              allow_nil?: false,
              public?: true
            ),

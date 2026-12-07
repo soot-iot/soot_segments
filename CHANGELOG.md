@@ -45,6 +45,22 @@ the project adheres to semantic versioning.
   `--segment`; both mix tasks now raise a `Mix.Error` naming the option,
   and refuse a module that is not a segment.
 
+- On Postgres, reading a `SegmentRow` or `SegmentVersion` raised
+  (`cannot load "…" as type Ash.Type.Atom`) whenever the atom for its
+  `name` / `segment_name` / `source_stream` did not exist yet in the VM,
+  e.g. listing segments before their modules were loaded, or after one
+  was deleted. Those attributes now load with `String.to_atom/1`;
+  `granularity` is constrained to the four known values.
+- A project set up with `mix soot_segments.install` alone got no
+  migration for the generated resources (`mix ash.codegen` reported no
+  changes, because no configured domain listed them) and no SAT solver
+  (every call on them raised "No SAT solver available"). The installer
+  now generates a `<App>.SootSegmentsResources` domain listing the two
+  modules, adds it to `:ash_domains`, and adds `:simple_sat` unless a
+  SAT solver is already a dependency. Checked end to end against
+  Postgres: install, codegen, migrate, register across runs, concurrent
+  registration.
+
 ### Added
 - Compile-time validation of segment declarations
   (`SootSegments.Segment.Transformers.ValidateDefinition`): at least one

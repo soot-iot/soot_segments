@@ -13,41 +13,41 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
     """
     #{short_doc()}
 
-    `SootSegments.Domain` ships its `SegmentRow` and `SegmentVersion`
-    resources as concrete library modules. The installer registers
-    that domain in the operator's `:ash_domains` config rather than
-    generating empty stub copies of the library defaults.
+    The library's own `SegmentRow` and `SegmentVersion` run on
+    `Ash.DataLayer.Ets`, which is empty after every restart. The
+    installer sets a project up to keep the registry in Postgres:
 
-    The library defaults run on `Ash.DataLayer.Ets` so the
-    soot_segments test suite can run with zero infra, but Postgres is
-    mandatory in the soot stack. The installer therefore composes
-    `ash_postgres.install` (wiring the consumer's Repo + the
-    `:ash_postgres` dep) and generates two AshPostgres-backed consumer
-    resource modules under `lib/<app>/`:
+      * composes `ash_postgres.install` (the Repo and the
+        `:ash_postgres` dep);
+      * generates `<App>.SegmentRow` (table `segment_rows`) and
+        `<App>.SegmentVersion` (table `segment_versions`) under
+        `lib/<app>/`. Each uses the matching
+        `SootSegments.Resource.<Name>` extension for its schema and the
+        `SootSegments.DefaultPolicies` fragment for its policies. You
+        own the files;
+      * points `config :soot_segments, segment_row:` /
+        `segment_version:` at them, which is what the registry, the
+        query helper and the mix tasks read;
+      * generates `<App>.SootSegmentsResources`, a domain that lists the
+        two modules. `mix ash.codegen` only writes migrations for
+        resources a configured domain lists, and `SootSegments.Domain`
+        (which the resources belong to) cannot list modules of your
+        application;
+      * adds `SootSegments.Domain` and that listing domain to
+        `:ash_domains`;
+      * adds `:soot_segments` to the formatter's `import_deps`, so
+        `segment do … end` blocks format without parentheses;
+      * sets `config :ash, default_string_length_count: :codepoints`
+        when the host has not chosen a value (Ash needs one to compile
+        resources);
+      * adds `{:simple_sat, "~> 0.1"}` unless `:picosat_elixir` or
+        `:simple_sat` is already a dependency (Ash needs a SAT solver to
+        evaluate the resources' policies).
 
-      * `<App>.SegmentRow` — table `segment_rows`
-      * `<App>.SegmentVersion` — table `segment_versions`
-
-    Each generated module applies the matching
-    `SootSegments.Resource.<Name>` extension which contributes the
-    schema (attributes, identities, lifecycle actions), and the
-    `SootSegments.DefaultPolicies` fragment which contributes the
-    policies. The modules are then registered in `config/config.exs` under
-    `:soot_segments, segment_row:` / `:soot_segments, segment_version:`
-    so the rest of soot_segments picks them up at boot. Operators
-    own the generated files post-install — edit the `postgres do … end`
-    block, add custom actions, etc. as needed.
-
-    soot_segments is purely server-side rollups — there is no router
-    work to do. The library wires up the materialized-view machinery
-    behind the scenes; operators interact with it via the registry
-    API and `mix soot_segments.gen_migrations`.
-
-    The installer also adds `:soot_segments` to the formatter's
-    `import_deps` (so `segment do … end` blocks format without
-    parentheses) and sets `config :ash, default_string_length_count:
-    :codepoints` when the host has not chosen a value, which Ash needs
-    to compile resources.
+    Running it again changes nothing. There is no router work: segments
+    are server-side rollups. Afterwards run `mix ash.codegen` and
+    `mix ash.setup`, declare segments, and render their ClickHouse DDL
+    with `mix soot_segments.gen_migrations`.
 
     Composed by `mix soot.install`; can also be run standalone.
 
@@ -106,8 +106,10 @@ if Code.ensure_loaded?(Igniter) do
       |> register_domain()
       |> configure_ash()
       |> compose_ash_postgres()
+      |> ensure_sat_solver()
       |> generate_consumer_resources()
       |> register_consumer_resources()
+      |> list_consumer_resources()
       |> note_next_steps()
     end
 
@@ -184,6 +186,108 @@ if Code.ensure_loaded?(Igniter) do
       )
     end
 
+    # Ash evaluates policies with a SAT solver and ships none. Without
+    # one every call on the generated resources raises "No SAT solver
+    # available". Leaves an existing choice (either solver) alone.
+    defp ensure_sat_solver(igniter) do
+      if Igniter.Project.Deps.has_dep?(igniter, :picosat_elixir) or
+           Igniter.Project.Deps.has_dep?(igniter, :simple_sat) do
+        igniter
+      else
+        Igniter.Project.Deps.add_dep(igniter, {:simple_sat, "~> 0.1"})
+      end
+    end
+
+    # The generated resources belong to `SootSegments.Domain`, which
+    # accepts them (`allow_unregistered? true`) but cannot list modules
+    # of the host application, and `mix ash.codegen` only writes
+    # migrations for resources that some configured domain lists. This
+    # host-owned domain exists to list them.
+    defp list_consumer_resources(igniter) do
+      domain = Igniter.Project.Module.module_name(igniter, "SootSegmentsResources")
+      resources = Enum.map(@resources, &consumer_module(igniter, &1.name))
+      {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, domain)
+
+      igniter =
+        if exists? do
+          Enum.reduce(resources, igniter, &add_resource_reference(&2, domain, &1))
+        else
+          Igniter.Project.Module.create_module(
+            igniter,
+            domain,
+            listing_domain_body(igniter, resources)
+          )
+        end
+
+      Igniter.Project.Config.configure(
+        igniter,
+        "config.exs",
+        otp_app(igniter),
+        [:ash_domains],
+        [domain],
+        updater: fn list -> Igniter.Code.List.append_new_to_list(list, domain) end
+      )
+    end
+
+    # Adds `resource <module>` to the domain's `resources` block unless
+    # it is already there.
+    defp add_resource_reference(igniter, domain, resource) do
+      Igniter.Project.Module.find_and_update_module!(igniter, domain, fn zipper ->
+        {:ok, reference_resource(zipper, resource)}
+      end)
+    end
+
+    defp reference_resource(zipper, resource) do
+      alias Igniter.Code.{Common, Function}
+
+      with {:ok, block} <- Function.move_to_function_call_in_current_scope(zipper, :resources, 1),
+           {:ok, block} <- Common.move_to_do_block(block) do
+        if listed?(block, resource) do
+          zipper
+        else
+          Common.add_code(block, "resource #{inspect(resource)}")
+        end
+      else
+        :error ->
+          Common.add_code(zipper, """
+          resources do
+            resource #{inspect(resource)}
+          end
+          """)
+      end
+    end
+
+    defp listed?(resources_block, resource) do
+      match?(
+        {:ok, _},
+        Igniter.Code.Function.move_to_function_call_in_current_scope(
+          resources_block,
+          :resource,
+          [1, 2],
+          &Igniter.Code.Function.argument_equals?(&1, 0, resource)
+        )
+      )
+    end
+
+    defp listing_domain_body(igniter, resources) do
+      """
+      @moduledoc \"\"\"
+      Lists the Postgres-backed resources `mix soot_segments.install`
+      generated, so that `mix ash.codegen` writes migrations for them.
+
+      The resources themselves belong to `SootSegments.Domain` and are
+      called through it. Generated by `mix soot_segments.install`; you
+      own this file.
+      \"\"\"
+
+      use Ash.Domain, otp_app: :#{otp_app(igniter)}, validate_config_inclusion?: false
+
+      resources do
+      #{Enum.map_join(resources, "\n", &"  resource #{inspect(&1)}")}
+      end
+      """
+    end
+
     defp consumer_module(igniter, name) do
       Igniter.Project.Module.module_name(igniter, name)
     end
@@ -224,17 +328,18 @@ if Code.ensure_loaded?(Igniter) do
       Igniter.add_notice(igniter, """
       soot_segments installed.
 
-      `SootSegments.Domain` is registered in `:ash_domains`. The
-      AshPostgres-backed `SegmentRow` and `SegmentVersion` consumer
-      resources have been generated under `lib/<app>/segment_row.ex`
-      and `lib/<app>/segment_version.ex` and registered in
-      `config/config.exs` under `:soot_segments, segment_row:` /
-      `:soot_segments, segment_version:`. The Repo module and
-      `:ash_postgres` dep were wired by the composed
-      `ash_postgres.install`.
+      Generated `lib/<app>/segment_row.ex` and
+      `lib/<app>/segment_version.ex`: AshPostgres-backed `SegmentRow`
+      and `SegmentVersion` resources, registered in `config/config.exs`
+      under `:soot_segments, segment_row:` / `segment_version:` and
+      listed in the new `<App>.SootSegmentsResources` domain so
+      `mix ash.codegen` sees them. You own these files.
 
-      Operators own the generated resource files — edit the
-      `postgres do … end` blocks, add custom actions, etc. as needed.
+      `SootSegments.Domain` and `<App>.SootSegmentsResources` are in
+      `:ash_domains`. The Repo module and the `:ash_postgres` dep were
+      wired by the composed `ash_postgres.install`. `:simple_sat` was
+      added unless a SAT solver was already a dependency (Ash needs one
+      to evaluate policies).
 
       Next steps:
 

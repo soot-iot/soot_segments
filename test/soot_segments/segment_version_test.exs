@@ -87,4 +87,30 @@ defmodule SootSegments.SegmentVersionTest do
                )
     end
   end
+
+  # AshPostgres stores atom attributes as text. A registry row has to
+  # load in a VM where the segment module that named it is not loaded
+  # (an admin page listing every segment) or no longer exists.
+  describe "loading names stored as text" do
+    for {resource, attribute} <- [
+          {SootSegments.SegmentRow, :name},
+          {SootSegments.SegmentRow, :source_stream},
+          {SootSegments.SegmentVersion, :segment_name}
+        ] do
+      test "#{inspect(resource)}.#{attribute} loads a name with no existing atom" do
+        attribute = Ash.Resource.Info.attribute(unquote(resource), unquote(attribute))
+        stored = "unseen_#{unquote(attribute)}_#{System.unique_integer([:positive])}"
+
+        assert {:ok, atom} = Ash.Type.cast_stored(attribute.type, stored, attribute.constraints)
+        assert Atom.to_string(atom) == stored
+      end
+    end
+
+    test "granularity and status are limited to their known values" do
+      row = &Ash.Resource.Info.attribute(SootSegments.SegmentRow, &1)
+
+      assert row.(:granularity).constraints[:one_of] == SootSegments.Segment.granularities()
+      assert row.(:status).constraints[:one_of] == [:active, :paused, :retired]
+    end
+  end
 end

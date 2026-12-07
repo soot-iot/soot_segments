@@ -101,6 +101,93 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
     end
   end
 
+  describe "listing domain" do
+    @domain_path "lib/test/soot_segments_resources.ex"
+
+    test "generates a host domain that lists the two resources" do
+      result =
+        setup_project()
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> assert_creates(@domain_path)
+
+      content = Rewrite.Source.get(result.rewrite.sources[@domain_path], :content)
+
+      assert content =~ "defmodule Test.SootSegmentsResources"
+      assert content =~ "use Ash.Domain, otp_app: :test"
+      assert content =~ "resource(Test.SegmentRow)"
+      assert content =~ "resource(Test.SegmentVersion)"
+    end
+
+    test "adds it to :ash_domains next to SootSegments.Domain" do
+      diff =
+        setup_project()
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> diff(only: "config/config.exs")
+
+      assert diff =~ "ash_domains: [SootSegments.Domain, Test.SootSegmentsResources]"
+    end
+
+    test "adds a missing resource to a listing domain that already exists" do
+      existing = """
+      defmodule Test.SootSegmentsResources do
+        use Ash.Domain, otp_app: :test, validate_config_inclusion?: false
+
+        resources do
+          resource Test.SegmentRow
+        end
+      end
+      """
+
+      result =
+        test_project(files: %{@domain_path => existing})
+        |> Igniter.compose_task("soot_segments.install", [])
+
+      content = Rewrite.Source.get(result.rewrite.sources[@domain_path], :content)
+
+      assert content =~ "Test.SegmentVersion"
+      assert length(String.split(content, "Test.SegmentRow")) == 2
+    end
+
+    test "running twice leaves it unchanged" do
+      setup_project()
+      |> Igniter.compose_task("soot_segments.install", [])
+      |> apply_igniter!()
+      |> Igniter.compose_task("soot_segments.install", [])
+      |> assert_unchanged(@domain_path)
+    end
+  end
+
+  describe "SAT solver" do
+    test "adds simple_sat when the project has no SAT solver" do
+      diff =
+        setup_project()
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> diff(only: "mix.exs")
+
+      assert diff =~ ~s|{:simple_sat, "~> 0.1"}|
+    end
+
+    test "leaves a project that already has picosat_elixir alone" do
+      mix_exs = """
+      defmodule Test.MixProject do
+        use Mix.Project
+
+        def project do
+          [app: :test, version: "0.1.0", deps: deps()]
+        end
+
+        defp deps do
+          [{:picosat_elixir, "~> 0.2"}]
+        end
+      end
+      """
+
+      test_project(files: %{"mix.exs" => mix_exs})
+      |> Igniter.compose_task("soot_segments.install", [])
+      |> assert_unchanged("mix.exs")
+    end
+  end
+
   describe "formatter" do
     test "imports the :soot_segments formatter rules" do
       setup_project()
