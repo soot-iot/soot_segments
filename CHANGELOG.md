@@ -25,12 +25,20 @@ the project adheres to semantic versioning.
   ClickHouse server.
 
 ### Fixed
+- `mix soot_segments.install` left the project without a migration for
+  `segment_rows` / `segment_versions` unless `mix ash.codegen` was run
+  by hand, and composed after another installer it left two migrations
+  named `initialize`, which do not run. It now queues one
+  `mix ash.codegen install_soot_segments` when (and only when) it
+  generated resources, drops the `initialize` that
+  `ash_postgres.install` queues, and picks `install_soot_segments_2`,
+  `_3`, ... when a migration with the name exists already. Run directly
+  in a project without `:ash_postgres` it adds and fetches the
+  dependency instead of warning.
 - `mix igniter.install soot_segments` in a project without
   `:ash_postgres` generated AshPostgres resources with no Repo and no
   dependency: the installer now declares `installs:` so Igniter fetches
-  `ash_postgres` and runs its installer first; `mix
-  soot_segments.install` run directly without it warns instead of
-  staying silent. The `:simple_sat` dependency the installer adds is
+  `ash_postgres` and runs its installer first. The `:simple_sat` dependency the installer adds is
   fetched, so the next mix task does not stop at "run mix deps.get".
 
 ### Added

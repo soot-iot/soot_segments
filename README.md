@@ -213,9 +213,8 @@ config :soot_segments,
 
 `mix igniter.install soot_segments` does that (for the unreleased
 package: `mix igniter.install soot_segments@github:soot-iot/soot_segments`).
-`mix soot_segments.install` does the same in a project that already
-has `:ash_postgres`; without it there is no Repo to generate against
-and the installer says so. It fetches `:ash_postgres` and composes
+`mix soot_segments.install`, run directly in a project that has the
+dependency, does the same. It fetches `:ash_postgres` and composes
 `ash_postgres.install`; generates the two
 AshPostgres-backed modules and registers them under
 `config :soot_segments`; generates `<App>.SootSegmentsResources`, a
@@ -224,8 +223,11 @@ resources a configured domain lists, and `SootSegments.Domain`, which
 they belong to, cannot list your application's modules); adds both
 domains to `:ash_domains`; adds the formatter import; and adds
 `:simple_sat` (and fetches it) unless the project already has a SAT
-solver, which Ash needs to evaluate policies. Follow it with `mix ash.codegen` and
-`mix ash.setup`.
+solver, which Ash needs to evaluate policies. When it generated the
+resources it finishes with `mix ash.codegen install_soot_segments`,
+which writes the migration for the two tables (never one named
+`initialize`; `install_soot_segments_2` and so on if that name is
+taken); a re-run writes none. Follow it with `mix ash.setup`.
 
 Segment and stream names are atoms in Elixir and text in Postgres. They
 are read back with `String.to_atom/1`, so a row still loads when the

@@ -7,9 +7,9 @@
 #     test/integration/generated_app.sh
 #
 # Creates a throwaway Mix project in a temp directory, installs this
-# checkout into it with `mix igniter.install`, generates and runs the
-# migrations, registers a segment through `mix soot_segments.gen_migrations`
-# (v1), changes its definition and registers it again (v2), and then runs
+# checkout into it with `mix igniter.install` (which also writes the
+# migration), runs the migrations, runs the installer again, registers a
+# segment through `mix soot_segments.gen_migrations` (v1), changes its definition and registers it again (v2), and then runs
 # test/integration/generated_app_check.exs inside the app, in a separate
 # BEAM, so everything it sees comes from Postgres: the versions, a
 # concurrent first registration, and pause / resume / retire through the
@@ -82,11 +82,8 @@ grep -q "default_string_length_count: :codepoints" config/config.exs ||
   fail "installer did not set default_string_length_count"
 grep -q ":simple_sat" mix.exs || fail "installer did not add a SAT solver"
 
-step "running the installer again changes nothing"
-before="$(find lib config mix.exs .formatter.exs -type f | sort | xargs cat | sha256sum)"
-mix soot_segments.install --yes >/dev/null
-after="$(find lib config mix.exs .formatter.exs -type f | sort | xargs cat | sha256sum)"
-test "$before" = "$after" || fail "second installer run changed files"
+empty="$(find . -path ./deps -prune -o -path ./_build -prune -o -type f -empty -print)"
+test -z "$empty" || fail "empty files generated: $empty"
 
 # Point the generated Repo at the database under test.
 cat >> config/dev.exs <<'CONFIG'
@@ -95,18 +92,29 @@ config :segments_host, SegmentsHost.Repo, url: System.fetch_env!("DATABASE_URL")
 config :logger, level: :warning
 CONFIG
 
-# `ash_postgres.install` already ran `mix ash.codegen initialize`; start
-# over so the tables come from one named migration.
-rm -rf priv/repo/migrations priv/resource_snapshots
-
-step "mix ash.codegen (must produce both tables)"
-mix ash.codegen install_soot_segments
+step "The installer's codegen: one migration, install_soot_segments, with both tables"
+# (plus the `_extensions_1` migration AshPostgres writes alongside it)
+ls priv/repo/migrations/*_install_soot_segments.exs >/dev/null ||
+  fail "no migration named install_soot_segments: $(ls priv/repo/migrations 2>/dev/null)"
+if ls priv/repo/migrations | grep -v -E '_install_soot_segments(_extensions_[0-9]+)?\.exs$'; then
+  fail "migrations not named after install_soot_segments"
+fi
 for table in segment_rows segment_versions; do
   grep -rq "create table(:$table" priv/repo/migrations || fail "no migration creates table $table"
 done
 
 step "mix ash.setup"
 mix ash.setup
+
+step "mix ash.codegen --check (nothing left to generate)"
+mix ash.codegen --check
+
+step "running the installer again changes nothing and generates no migration"
+before="$(find lib config priv mix.exs .formatter.exs -type f | sort | xargs cat | sha256sum)"
+mix soot_segments.install --yes >/dev/null
+after="$(find lib config priv mix.exs .formatter.exs -type f | sort | xargs cat | sha256sum)"
+test "$before" = "$after" || fail "second installer run changed files"
+mix ash.codegen --check
 
 segment() {
   cat > lib/segments_host/vibration_p95.ex <<SEGMENT
@@ -197,5 +205,22 @@ if mix soot_segments.gen_backfill --out "$work/never.sql" --segment SegmentsHost
   fail "gen_backfill accepted a retired segment"
 fi
 grep -q "is retired" "$work/err" || fail "gen_backfill did not say the segment is retired"
+
+# Last, because it rewrites the schema: a resource that is gone (file,
+# snapshot and table) is generated again by the installer, and the
+# migration for it must not reuse the name of the first one, or Ecto
+# refuses to migrate at all.
+step "re-installing after a generated resource was deleted: a second, differently named migration"
+rm lib/segments_host/segment_version.ex
+rm -rf priv/resource_snapshots/repo/segment_versions
+mix run -e 'SegmentsHost.Repo.query!("DROP TABLE segment_versions")'
+mix soot_segments.install --yes >/dev/null
+test -f lib/segments_host/segment_version.ex || fail "installer did not generate SegmentVersion again"
+ls priv/repo/migrations/*_install_soot_segments_2.exs >/dev/null ||
+  fail "no migration named install_soot_segments_2: $(ls priv/repo/migrations)"
+test "$(ls priv/repo/migrations/*_install_soot_segments.exs | wc -l)" = 1 ||
+  fail "two migrations named install_soot_segments"
+mix ash.migrate
+mix ash.codegen --check
 
 step "generated app OK"

@@ -44,8 +44,18 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
         `:simple_sat` is already a dependency (Ash needs a SAT solver to
         evaluate the resources' policies).
 
-    Running it again changes nothing. There is no router work: segments
-    are server-side rollups. Afterwards run `mix ash.codegen` and
+    When it generated resources, the installer finishes by running
+    `mix ash.codegen install_soot_segments`, which writes the migration
+    for the two tables. (`ash_postgres.install` would call it
+    `initialize`, as it does for every installer that composes it, and
+    two migrations of one name do not run. Composed by another
+    installer that generates resources after this one, the one
+    migration carries that installer's name.) If a migration named
+    `install_soot_segments` exists already, the name gets a numeric
+    suffix (`install_soot_segments_2`).
+
+    Running it again changes nothing and writes no migration. There is
+    no router work: segments are server-side rollups. Afterwards run
     `mix ash.setup`, declare segments, and render their ClickHouse DDL
     with `mix soot_segments.gen_migrations`.
 
@@ -103,13 +113,18 @@ if Code.ensure_loaded?(Igniter) do
       }
     end
 
+    @codegen_name "install_soot_segments"
+
     @impl Igniter.Mix.Task
     def igniter(igniter) do
+      {igniter, generated?} = any_resource_missing?(igniter)
+
       igniter
       |> Igniter.Project.Formatter.import_dep(:soot_segments)
       |> register_domain()
       |> configure_ash()
       |> compose_ash_postgres()
+      |> name_codegen(generated?)
       |> ensure_sat_solver()
       |> generate_consumer_resources()
       |> register_consumer_resources()
@@ -148,23 +163,103 @@ if Code.ensure_loaded?(Igniter) do
     # config, and dev/test/runtime DB URLs. `mix igniter.install
     # soot_segments` fetches `:ash_postgres` first (`installs:` above),
     # so the task is there. Run directly (`mix soot_segments.install`)
-    # in a project without `:ash_postgres` it is not, and the generated
-    # resources would not compile: say so instead of staying silent.
+    # in a project without `:ash_postgres`, `installs:` is not honoured:
+    # the dependency is added and fetched here first. In Igniter's test
+    # mode nothing can be fetched; the rest of the installer still runs.
     defp compose_ash_postgres(igniter) do
-      argv = if igniter.args.options[:yes], do: ["--yes"], else: []
+      yes? = igniter.args.options[:yes] == true
+      argv = if yes?, do: ["--yes"], else: []
 
-      Igniter.compose_task(igniter, "ash_postgres.install", argv, fn igniter ->
-        Igniter.add_warning(igniter, """
-        :ash_postgres is not a dependency of this project, so `ash_postgres.install`
-        could not run: there is no Repo, and the generated SegmentRow / SegmentVersion
-        (AshPostgres resources) will not compile. Either run
+      cond do
+        Mix.Task.get("ash_postgres.install") ->
+          Igniter.compose_task(igniter, "ash_postgres.install", argv)
 
-            mix igniter.install soot_segments
+        igniter.assigns[:test_mode?] ->
+          igniter
 
-        which fetches it, or add {:ash_postgres, "~> 2.6"} to mix.exs, run
-        `mix deps.get` and `mix ash_postgres.install`.
-        """)
+        true ->
+          igniter
+          |> Igniter.Project.Deps.add_dep({:ash_postgres, "~> 2.6"}, yes?: yes?)
+          |> Igniter.apply_and_fetch_dependencies(yes: yes?, error_on_abort?: true)
+          |> Igniter.compose_task("ash_postgres.install", argv)
+      end
+    end
+
+    defp any_resource_missing?(igniter) do
+      Enum.reduce(@resources, {igniter, false}, fn spec, {igniter, missing?} ->
+        {exists?, igniter} =
+          Igniter.Project.Module.module_exists(igniter, consumer_module(igniter, spec.name))
+
+        {igniter, missing? or not exists?}
       end)
+    end
+
+    # `ash_postgres.install` queues `mix ash.codegen initialize` every
+    # time it is composed, also when the Repo has long been set up. Two
+    # installers doing that yield two migrations called `initialize`,
+    # and Ecto refuses to run two migrations with one name. So
+    # `initialize` is taken out of the queued codegen.
+    #
+    # `Ash.Igniter.codegen/2` chains the names it is given with `_and_`,
+    # which is undone here. One `ash.codegen` run writes one migration
+    # holding every pending table, so one name is queued: this
+    # installer's when it generated resources in this run (it then
+    # stands in for whatever installers composed before it had queued),
+    # otherwise the names that were queued are left as they are. A
+    # re-run therefore queues nothing. ash_pki, soot_core,
+    # soot_telemetry and soot_contracts follow the same rule.
+    defp name_codegen(igniter, generated?) do
+      {codegen, others} = Enum.split_with(igniter.tasks, &match?({"ash.codegen", [_ | _]}, &1))
+
+      queued =
+        codegen
+        |> Enum.flat_map(fn {_task, [name | _]} -> String.split(name, "_and_") end)
+        |> Enum.reject(&(&1 == "initialize"))
+        |> Enum.uniq()
+
+      names = if generated?, do: [unique_codegen_name(igniter, @codegen_name)], else: queued
+
+      case names do
+        [] ->
+          %{igniter | tasks: others}
+
+        names ->
+          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", [Enum.join(names, "_and_")])
+      end
+    end
+
+    # A re-run after a generated resource was deleted generates it
+    # again, and a second migration with the name of the first does not
+    # run either. `base` when no migration of the project carries it
+    # yet, otherwise the first of `base_2`, `base_3`, ... that is free.
+    defp unique_codegen_name(igniter, base) do
+      taken = migration_names(igniter)
+
+      1
+      |> Stream.iterate(&(&1 + 1))
+      |> Stream.map(fn
+        1 -> base
+        n -> "#{base}_#{n}"
+      end)
+      |> Enum.find(&(&1 not in taken))
+    end
+
+    # The names (file name without timestamp and extension) of the
+    # migrations in `priv/<repo>/migrations`. Migrations are written by
+    # `mix ash.codegen`, not through Igniter, so outside of Igniter's
+    # test mode (where the project is a map of files) they are read
+    # from disk.
+    defp migration_names(igniter) do
+      paths =
+        if igniter.assigns[:test_mode?] do
+          Map.keys(igniter.assigns[:test_files] || %{})
+        else
+          Path.wildcard("priv/*/migrations/*.exs")
+        end
+
+      for path <- paths,
+          [_, name] <- [Regex.run(~r{(?:^|/)priv/[^/]+/migrations/\d+_(.+)\.exs$}, path)],
+          do: name
     end
 
     defp generate_consumer_resources(igniter) do
@@ -369,10 +464,13 @@ if Code.ensure_loaded?(Igniter) do
       added unless a SAT solver was already a dependency (Ash needs one
       to evaluate policies).
 
+      When it generated the resources, the installer runs
+      `mix ash.codegen #{@codegen_name}`, which writes the migration
+      for their tables.
+
       Next steps:
 
-        mix ash.codegen --name install_soot_segments
-        mix ash.setup
+        mix ash.setup                     # create the database, run the migration
         mix soot_segments.gen_migrations  # emit ClickHouse MV migrations
                                           # for any segments you declare
       """)

@@ -92,13 +92,61 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       info = Mix.Tasks.SootSegments.Install.info([], nil)
       assert [{:ash_postgres, _}] = info.installs
     end
+  end
 
-    test "warns when ash_postgres.install is not available" do
+  describe "codegen" do
+    defp queued_codegen(igniter) do
+      for {"ash.codegen", args} <- igniter.tasks, do: args
+    end
+
+    test "queues one codegen named after this installer" do
+      igniter = Igniter.compose_task(setup_project(), "soot_segments.install", [])
+      assert queued_codegen(igniter) == [["install_soot_segments"]]
+    end
+
+    test "takes the `initialize` of ash_postgres.install out and stands in for earlier names" do
       igniter =
-        Igniter.Test.test_project(files: %{})
+        setup_project()
+        |> Igniter.add_task("ash.codegen", ["initialize_and_install_ash_pki"])
         |> Igniter.compose_task("soot_segments.install", [])
 
-      assert Enum.any?(igniter.warnings, &(&1 =~ ":ash_postgres is not a dependency"))
+      assert queued_codegen(igniter) == [["install_soot_segments"]]
+    end
+
+    test "running it again queues nothing, and leaves what others queued" do
+      installed =
+        setup_project()
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> apply_igniter!()
+
+      assert installed |> Igniter.compose_task("soot_segments.install", []) |> queued_codegen() ==
+               []
+
+      assert installed
+             |> Igniter.add_task("ash.codegen", ["initialize"])
+             |> Igniter.add_task("ash.codegen", ["install_other"])
+             |> Igniter.compose_task("soot_segments.install", [])
+             |> queued_codegen() == [["install_other"]]
+    end
+
+    test "generating resources when a migration already carries the name: a suffix" do
+      queued = fn names ->
+        files = Map.new(names, &{"priv/repo/migrations/#{&1}.exs", "# migration\n"})
+
+        test_project(files: files)
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> queued_codegen()
+      end
+
+      assert queued.(["20260101000000_install_soot_segments_extensions_1"]) ==
+               [["install_soot_segments"]]
+
+      assert queued.(["20260101000001_install_soot_segments"]) == [["install_soot_segments_2"]]
+
+      assert queued.([
+               "20260101000001_install_soot_segments",
+               "20260201000000_install_soot_segments_2"
+             ]) == [["install_soot_segments_3"]]
     end
   end
 
@@ -256,12 +304,12 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       assert Enum.any?(igniter.notices, &(&1 =~ "SegmentVersion"))
     end
 
-    test "notice mentions ash.codegen + ash.setup" do
+    test "notice mentions the codegen it ran and ash.setup" do
       igniter =
         setup_project()
         |> Igniter.compose_task("soot_segments.install", [])
 
-      assert Enum.any?(igniter.notices, &(&1 =~ "mix ash.codegen --name install_soot_segments"))
+      assert Enum.any?(igniter.notices, &(&1 =~ "mix ash.codegen install_soot_segments"))
       assert Enum.any?(igniter.notices, &(&1 =~ "mix ash.setup"))
     end
   end
