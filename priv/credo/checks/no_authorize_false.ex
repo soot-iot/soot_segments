@@ -8,7 +8,7 @@ defmodule SootSegments.Credo.NoAuthorizeFalse do
   explicit actor (`SootSegments.Actors.system/1` or a caller-supplied
   Device / User actor).
 
-  See umbrella `soot/POLICY-SPEC.md` §7 for the policy.
+  See `docs/POLICY-SPEC.md` §7 in the `soot` repository for the policy.
   """
 
   use Credo.Check,
