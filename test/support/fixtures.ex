@@ -170,6 +170,54 @@ defmodule SootSegments.Test.Fixtures.Streams.Heartbeat do
   end
 end
 
+defmodule SootSegments.Test.Fixtures.PowerHourlyFromModule do
+  @moduledoc """
+  Names its source by stream module, so it is checked against the
+  stream's fields when it compiles.
+  """
+  use SootSegments.Segment.Definition
+
+  segment do
+    name :power_hourly
+    source_stream SootSegments.Test.Fixtures.Streams.Power
+
+    filter pulses: 3
+
+    dimensions do
+      dimension :device_id
+    end
+
+    metrics do
+      metric :watts_avg, :avg, column: :watts
+      metric :pulses_sum, :sum, column: :pulses
+    end
+  end
+end
+
+defmodule SootSegments.Test.Fixtures.PowerMismatch do
+  @moduledoc """
+  Names its source stream by name only and does not fit it: caught at
+  registration when the `:power` stream is configured.
+  """
+  use SootSegments.Segment.Definition
+
+  segment do
+    name :power_mismatch
+    source_stream :power
+
+    filter pulses: "many"
+
+    dimensions do
+      dimension :site
+    end
+
+    metrics do
+      metric :amps_avg, :avg, column: :amps
+      metric :devices, :max, column: :device_id
+    end
+  end
+end
+
 defmodule SootSegments.Test.Fixtures.HeartbeatByFirmware do
   @moduledoc """
   Groups by a nullable string and an integer column, covers every

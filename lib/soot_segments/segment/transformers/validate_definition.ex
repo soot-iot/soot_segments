@@ -17,11 +17,20 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
     * a `retention` that is not a single `days:` / `months:` / `years:`
       pair with a positive integer;
     * a `filter` value that is not a string, number, boolean or non-nil
-      atom.
+      atom;
+    * when `source_stream` is a `soot_telemetry` stream module: any
+      dimension, metric column or filter that does not fit the stream's
+      declared fields (`SootSegments.Segment.SourceCheck`).
+
+  A `source_stream` given as a stream module is replaced by the stream's
+  name, so `SootSegments.Segment.Info.source_stream/1` always returns
+  the name; the module is kept as
+  `SootSegments.Segment.Info.source_stream_module/1`.
   """
 
   use Spark.Dsl.Transformer
 
+  alias SootSegments.Segment.SourceCheck
   alias Spark.Dsl.Transformer
   alias Spark.Error.DslError
 
@@ -31,6 +40,7 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
   @impl true
   def transform(dsl_state) do
     module = Transformer.get_persisted(dsl_state, :module)
+    {dsl_state, stream} = resolve_source(dsl_state)
     dimensions = Transformer.get_entities(dsl_state, [:segment, :dimensions])
     metrics = Transformer.get_entities(dsl_state, [:segment, :metrics])
     opt = fn key, default -> Transformer.get_option(dsl_state, [:segment], key, default) end
@@ -38,7 +48,7 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
     checks =
       [
         identifier(opt.(:name, nil), [:segment, :name]),
-        identifier(opt.(:source_stream, nil), [:segment, :source_stream]),
+        source_stream_identifier(opt.(:source_stream, nil)),
         target(opt.(:target, nil)),
         retention(opt.(:retention, [])),
         Enum.map(opt.(:filter, []), &filter_pair/1),
@@ -50,10 +60,74 @@ defmodule SootSegments.Segment.Transformers.ValidateDefinition do
 
     case checks |> List.flatten() |> Enum.find(&(&1 != :ok)) do
       nil ->
-        :ok
+        source(dsl_state, stream, module)
 
       {:error, message, path} ->
         {:error, DslError.exception(message: message, path: path, module: module)}
+    end
+  end
+
+  # `source_stream` may name the stream module. The option is rewritten
+  # to the stream's name, which is what the rest of the library (and the
+  # fingerprint) works with.
+  defp resolve_source(dsl_state) do
+    source = Transformer.get_option(dsl_state, [:segment], :source_stream)
+
+    if module_name?(source) and SourceCheck.stream?(source) do
+      dsl_state =
+        dsl_state
+        |> Transformer.set_option([:segment], :source_stream, SourceCheck.stream_name(source))
+        |> Transformer.persist(:source_stream_module, source)
+
+      {dsl_state, source}
+    else
+      {dsl_state, nil}
+    end
+  end
+
+  defp module_name?(atom), do: is_atom(atom) and match?("Elixir." <> _, Atom.to_string(atom))
+
+  defp source(dsl_state, nil, _module), do: {:ok, dsl_state}
+
+  defp source(dsl_state, stream, module) do
+    definition = %{
+      dimensions:
+        dsl_state |> Transformer.get_entities([:segment, :dimensions]) |> Enum.map(& &1.name),
+      metric_columns:
+        for(
+          %{name: name, column: column} <-
+            Transformer.get_entities(dsl_state, [:segment, :metrics]),
+          column,
+          do: {name, column}
+        ),
+      filter: Transformer.get_option(dsl_state, [:segment], :filter, [])
+    }
+
+    case SourceCheck.check(stream, definition) do
+      [] ->
+        {:ok, dsl_state}
+
+      messages ->
+        {:error,
+         DslError.exception(
+           message:
+             "the segment does not fit its source stream #{inspect(stream)}:\n" <>
+               Enum.map_join(messages, "\n", &("  * " <> &1)),
+           path: [:segment, :source_stream],
+           module: module
+         )}
+    end
+  end
+
+  defp source_stream_identifier(name) do
+    if module_name?(name) do
+      {:error,
+       "source_stream #{inspect(name)} is a module name but not a compiled soot_telemetry " <>
+         "stream. Name a module that does `use SootTelemetry.Stream.Definition` (with " <>
+         "soot_telemetry among the application's dependencies), or give the stream's name",
+       [:segment, :source_stream]}
+    else
+      identifier(name, [:segment, :source_stream])
     end
   end
 

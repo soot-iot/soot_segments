@@ -10,6 +10,9 @@ defmodule SootSegments.MixProject do
       version: @version,
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
+      # test/integration holds the generated-app script and the checks it
+      # runs inside that app; none of it is an ExUnit test.
+      test_ignore_filters: [&String.starts_with?(&1, "test/integration/")],
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() == :prod,
       deps: deps(),
@@ -65,7 +68,8 @@ defmodule SootSegments.MixProject do
   defp aliases do
     [
       format: "format --migrate",
-      credo: "credo --strict"
+      credo: "credo --strict",
+      sobelow: "sobelow --config"
     ]
   end
 
@@ -85,11 +89,15 @@ defmodule SootSegments.MixProject do
       {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
       {:simple_sat, "~> 0.1", only: [:dev, :test]},
-      # The ClickHouse integration tests build their source tables with
-      # soot_telemetry's own DDL generator and talk to the server
-      # through `ch`. Neither is needed to compile or run the library.
-      {:soot_telemetry, github: "soot-iot/soot_telemetry", branch: "main", only: :test},
-      {:ch, "~> 0.9", only: :test},
+      # Never a dependency of the library: `SootSegments.Segment.SourceCheck`
+      # reads a host's stream modules only when the host has
+      # soot_telemetry. Here it is what that check is tested against and
+      # analysed with (dialyzer runs in :dev), and the ClickHouse
+      # integration tests build their source tables with its DDL
+      # generator.
+      {:soot_telemetry, github: "soot-iot/soot_telemetry", branch: "main", only: [:dev, :test]},
+      # The ClickHouse client of the integration tests.
+      {:ch, "~> 0.9", only: [:dev, :test]},
       {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
       {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]

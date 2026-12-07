@@ -11,7 +11,7 @@ defmodule SootSegments.Segment do
           granularity :hour
           retention months: 24
 
-          filter [tenant_id: "acme"]
+          filter [tenant_id: "5f0c8a3e-2f4b-4c57-9d0e-6a1b2c3d4e5f"]
 
           dimensions do
             dimension :tenant_id
@@ -42,6 +42,16 @@ defmodule SootSegments.Segment do
   `retention` is a single `days:` / `months:` / `years:` pair and
   becomes a TTL on the target table. `target` replaces the default
   `segment_<name>` table-name prefix.
+
+  `source_stream` is the stream's name or, when the application also
+  has `soot_telemetry`, the stream module itself:
+
+      source_stream MyApp.Telemetry.Vibration
+
+  With the module, dimensions, metric columns and filters are checked
+  against the stream's declared fields when the segment compiles. With
+  only a name the same check runs when the segment is registered; see
+  `SootSegments.Segment.SourceCheck`.
 
   `SootSegments.Segment.Transformers.ValidateDefinition` lists the
   declarations that are rejected at compile time.
@@ -109,7 +119,8 @@ defmodule SootSegments.Segment do
       source_stream: [
         type: :atom,
         required: true,
-        doc: "The telemetry stream this segment rolls up."
+        doc:
+          "The telemetry stream this segment rolls up: its name (`:vibration`), or the `soot_telemetry` stream module (`MyApp.Telemetry.Vibration`), in which case the segment is checked against the stream's fields at compile time."
       ],
       granularity: [
         type: {:one_of, @granularities},
@@ -125,7 +136,7 @@ defmodule SootSegments.Segment do
       filter: [
         type: :keyword_list,
         default: [],
-        doc: "Equality predicates as a keyword list, e.g. `[tenant_id: \"acme\", model: \"X\"]`."
+        doc: "Equality predicates as a keyword list, e.g. `[model: \"X\", channel: 3]`."
       ],
       raw_where: [
         type: :string,

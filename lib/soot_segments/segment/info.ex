@@ -22,9 +22,20 @@ defmodule SootSegments.Segment.Info do
   @spec metrics(module()) :: [Metric.t()]
   def metrics(module), do: Spark.Dsl.Extension.get_entities(module, [:segment, :metrics])
 
-  @doc "Convenience: stream name from `source_stream`."
+  @doc """
+  The source stream's name. When the segment declared its
+  `source_stream` as a stream module, this is that stream's name.
+  """
   @spec source_stream(module()) :: atom()
   def source_stream(module), do: segment_source_stream!(module)
+
+  @doc """
+  The `soot_telemetry` stream module the segment named as its
+  `source_stream`, or `nil` when it gave only the stream's name.
+  """
+  @spec source_stream_module(module()) :: module() | nil
+  def source_stream_module(module),
+    do: Spark.Dsl.Extension.get_persisted(module, :source_stream_module)
 
   @doc "Convenience: bucket granularity."
   @spec granularity(module()) :: atom()

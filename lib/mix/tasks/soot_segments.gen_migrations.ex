@@ -17,6 +17,25 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
   definition change the next run therefore emits the `_v<n+1>` table and
   view; the statements for older versions are not repeated.
 
+  ## Segment status
+
+  What is rendered follows the segment's stored `status`
+  (`SootSegments.SegmentRow`), so applying the file brings ClickHouse in
+  line with it. Every statement is safe to apply again.
+
+    * `:active` — `CREATE TABLE IF NOT EXISTS` and
+      `CREATE MATERIALIZED VIEW IF NOT EXISTS` for the current version.
+      This is also what resumes a paused segment.
+    * `:paused` — the current version's `CREATE TABLE IF NOT EXISTS`
+      followed by `DROP VIEW IF EXISTS` for its view: the table stays
+      queryable and nothing new is rolled up into it. Rows inserted into
+      the source while the view is gone are not rolled up later either;
+      after resuming, `mix soot_segments.gen_backfill --from … --until …`
+      fills the gap.
+    * `:retired` — `DROP VIEW IF EXISTS` for the view of every version
+      of the segment. The segment is not registered again and no table
+      is dropped; what was rolled up stays until an operator removes it.
+
   With the default ETS resources the registry is empty at the start of
   every `mix` run, so every segment renders as `_v1`. Version numbers
   only advance across runs once the resources are backed by a database.
@@ -70,8 +89,42 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
   end
 
   defp render(module, ddl_opts) do
-    %{segment: segment} = register!(module)
-    DDL.create_view(module, Keyword.put(ddl_opts, :target, segment.target))
+    db = ddl_opts[:database]
+
+    case retired_targets(module) do
+      nil ->
+        %{segment: segment} = register!(module)
+        render_current(module, segment, ddl_opts)
+
+      targets ->
+        "-- #{inspect(module)} is retired: its views are dropped, its tables are kept.\n" <>
+          Enum.map_join(targets, "\n", &DDL.drop_mv(&1, db))
+    end
+  end
+
+  defp render_current(module, %{status: :paused, target: target}, ddl_opts) do
+    db = ddl_opts[:database]
+
+    "-- #{inspect(module)} is paused: the table is kept, its view is dropped.\n" <>
+      DDL.create_table(module, target, db) <> "\n\n" <> DDL.drop_mv(target, db)
+  end
+
+  defp render_current(module, %{target: target}, ddl_opts),
+    do: DDL.create_view(module, Keyword.put(ddl_opts, :target, target))
+
+  # The target tables of every version of a retired segment, oldest
+  # first; nil when the segment is not retired.
+  defp retired_targets(module) do
+    name = SootSegments.Segment.Info.name(module)
+    opts = [actor: SootSegments.Actors.system(:registry_sync)]
+
+    with {:ok, %{status: :retired}} <-
+           SootSegments.segment_row().get_by_name(name, [not_found_error?: false] ++ opts),
+         {:ok, versions} <- SootSegments.segment_version().for_segment(name, opts) do
+      versions |> Enum.sort_by(& &1.version) |> Enum.map(& &1.materialized_target)
+    else
+      _ -> nil
+    end
   end
 
   @doc false
@@ -109,8 +162,20 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
   @spec register!(module()) :: %{segment: struct(), version: struct()}
   def register!(module) do
     case Registry.register(module) do
-      {:ok, result} -> result
-      {:error, reason} -> Mix.raise("could not register #{inspect(module)}: #{inspect(reason)}")
+      {:ok, result} ->
+        result
+
+      {:error, :segment_retired} ->
+        Mix.raise("#{inspect(module)} is retired: it is no longer registered or rolled up")
+
+      {:error, {:source_mismatch, stream, messages}} ->
+        Mix.raise(
+          "#{inspect(module)} does not fit its source stream #{inspect(stream)}:\n" <>
+            Enum.map_join(messages, "\n", &("  * " <> &1))
+        )
+
+      {:error, reason} ->
+        Mix.raise("could not register #{inspect(module)}: #{inspect(reason)}")
     end
   end
 end

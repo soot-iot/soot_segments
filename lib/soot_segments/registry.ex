@@ -14,6 +14,18 @@ defmodule SootSegments.Registry do
   a new one; a `:retired` version is refused with
   `{:error, :cannot_reuse_retired_version}`.
 
+  A segment's `status` is left as it is: a `:paused` segment can be
+  registered (and versioned) and stays paused. A `:retired` segment is
+  refused with `{:error, :segment_retired}` and nothing is written; see
+  `SootSegments.SegmentRow` for what the statuses mean.
+
+  When the application has `soot_telemetry` and one of its configured
+  streams carries the segment's `source_stream` name, the segment is
+  first checked against that stream's fields
+  (`SootSegments.Segment.SourceCheck`); a mismatch is
+  `{:error, {:source_mismatch, stream_module, messages}}` and nothing is
+  written.
+
   The registry only writes these rows. It creates and drops nothing in
   ClickHouse: the tables and views of old versions stay until an operator
   removes them, so they can keep serving history.
@@ -48,7 +60,9 @@ defmodule SootSegments.Registry do
     fingerprint = Fingerprint.compute(module)
     descriptor = Fingerprint.descriptor(module)
 
-    with {:ok, version} <-
+    with :ok <- refuse_retired(name),
+         :ok <- SootSegments.Segment.SourceCheck.check_registered(module),
+         {:ok, version} <-
            ensure_version(name, fingerprint, descriptor, Info.target(module), @attempts),
          {:ok, segment} <- upsert_segment(module, name, version, @attempts) do
       {:ok, %{segment: segment, version: version}}
@@ -69,6 +83,14 @@ defmodule SootSegments.Registry do
     |> case do
       {:ok, acc} -> {:ok, Enum.reverse(acc)}
       err -> err
+    end
+  end
+
+  defp refuse_retired(name) do
+    case segment_module().get_by_name(name, read_opts()) do
+      {:ok, %{status: :retired}} -> {:error, :segment_retired}
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
     end
   end
 
