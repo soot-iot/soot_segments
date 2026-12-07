@@ -2,13 +2,13 @@ defmodule SootSegments.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/lawik/soot_segments"
+  @source_url "https://github.com/soot-iot/soot_segments"
 
   def project do
     [
       app: :soot_segments,
       version: @version,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() == :prod,
@@ -19,7 +19,7 @@ defmodule SootSegments.MixProject do
       docs: docs(),
       aliases: aliases(),
       dialyzer: [
-        plt_add_apps: [:mix, :ex_unit, :plug],
+        plt_add_apps: [:mix, :ex_unit],
         plt_core_path: "priv/plts",
         plt_local_path: "priv/plts",
         ignore_warnings: ".dialyzer_ignore.exs",
@@ -71,23 +71,24 @@ defmodule SootSegments.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.24"},
-      {:spark, "~> 2.6"},
-      {:ash_pki, github: "soot-iot/ash_pki", branch: "main", override: true},
-      {:soot_core, github: "soot-iot/soot_core", branch: "main", override: true},
-      {:soot_telemetry, github: "soot-iot/soot_telemetry", branch: "main", override: true},
-      {:igniter, "~> 0.6", optional: true},
-      {:plug, "~> 1.19"},
+      {:ash, "~> 3.39"},
+      {:spark, "~> 2.7"},
+      {:igniter, "~> 0.9", optional: true},
       {:jason, "~> 1.4"},
 
       # Dev / test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.34", only: [:dev], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
       {:simple_sat, "~> 0.1", only: [:dev, :test]},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
-      {:usage_rules, "~> 1.2", only: [:dev], runtime: false}
+      # The ClickHouse integration tests build their source tables with
+      # soot_telemetry's own DDL generator and talk to the server
+      # through `ch`. Neither is needed to compile or run the library.
+      {:soot_telemetry, github: "soot-iot/soot_telemetry", branch: "main", only: :test},
+      {:ch, "~> 0.9", only: :test},
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
+      {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]
   end
 end

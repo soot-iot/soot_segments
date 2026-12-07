@@ -3,10 +3,11 @@
 Segment definitions, ClickHouse materialized-view compiler, versioning,
 and explicit-only backfill helpers.
 
-Depends on [`ash_pki`](../ash_pki), [`soot_core`](../soot_core), and
-[`soot_telemetry`](../soot_telemetry). Like the rest of the framework,
-`soot_segments` does not depend on a ClickHouse client; it stops at
-producing SQL artifacts.
+Segments roll up [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry)
+streams, but the library only needs the stream's name: it has no
+compile-time or runtime dependency on `soot_telemetry`, `soot_core` or
+`ash_pki`, and none on a ClickHouse client. It stops at producing SQL.
+Targets Elixir 1.20 / OTP 29 (`~> 1.18` in `mix.exs`).
 
 ## DSL
 
