@@ -43,8 +43,42 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
     test "exposes the documented option schema" do
       info = Mix.Tasks.SootSegments.Install.info([], nil)
       assert info.group == :soot
-      assert info.schema == [example: :boolean, yes: :boolean]
-      assert info.aliases == [y: :yes, e: :example]
+      assert info.schema == [yes: :boolean]
+      assert info.aliases == [y: :yes]
+    end
+
+    # `mix soot.install` hands its whole argv, `--example` included, to
+    # every child installer. soot_segments has no example to plant.
+    test "tolerates the umbrella's --example flag" do
+      setup_project()
+      |> Igniter.compose_task("soot_segments.install", ["--example", "--yes"])
+      |> assert_creates("lib/test/segment_row.ex")
+    end
+  end
+
+  describe "ash config" do
+    test "sets default_string_length_count when the host has not" do
+      diff =
+        setup_project()
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> diff(only: "config/config.exs")
+
+      assert diff =~ "default_string_length_count: :codepoints"
+    end
+
+    test "leaves an existing choice alone" do
+      config = """
+      import Config
+
+      config :ash, default_string_length_count: :graphemes
+      """
+
+      diff =
+        test_project(files: %{"config/config.exs" => config})
+        |> Igniter.compose_task("soot_segments.install", [])
+        |> diff(only: "config/config.exs")
+
+      refute diff =~ "codepoints"
     end
   end
 
@@ -192,7 +226,7 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       assert content =~ "repo(Test.Repo)"
     end
 
-    test "SegmentRow and SegmentVersion carry authorizer + admin bypass" do
+    test "both take their policies from the SootSegments.DefaultPolicies fragment" do
       result =
         setup_project()
         |> Igniter.compose_task("soot_segments.install", [])
@@ -203,11 +237,10 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
         assert content =~ "authorizers: [Ash.Policy.Authorizer]",
                "expected authorizer in #{path}"
 
-        assert content =~ "policies do",
-               "expected policies block in #{path}"
+        assert content =~ "fragments: [SootSegments.DefaultPolicies]",
+               "expected the default-policies fragment in #{path}"
 
-        assert content =~ "bypass actor_attribute_equals(:role, :admin) do",
-               "expected admin bypass in #{path}"
+        refute content =~ "policies do", "expected no copied policies block in #{path}"
       end
     end
 

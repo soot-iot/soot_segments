@@ -56,15 +56,30 @@ defmodule SootSegments.QueryTest do
       assert sql =~ "AND bucket <"
     end
 
-    test "explicit from/until are quoted" do
+    test "an undeclared dimension or metric raises" do
+      assert_raise ArgumentError, ~r/declares no dimension named :nope/, fn ->
+        Query.sql(VibrationP95, dims: [:device_id, :nope])
+      end
+
+      assert_raise ArgumentError, ~r/declares no metric named :nope/, fn ->
+        Query.cinder(VibrationP95, metrics: [:nope])
+      end
+    end
+
+    test "an explicit target needs no registration" do
+      Factories.reset!()
+      assert Query.sql(VibrationP95, target: "t_v9") =~ "FROM t_v9"
+    end
+
+    test "explicit from/until become UTC DateTime literals" do
       sql =
         Query.sql(VibrationP95,
           from: ~U[2026-04-25 00:00:00Z],
           until: ~U[2026-04-26 00:00:00Z]
         )
 
-      assert sql =~ "WHERE bucket >= '2026-04-25T00:00:00Z'"
-      assert sql =~ "AND bucket <  '2026-04-26T00:00:00Z'"
+      assert sql =~ "WHERE bucket >= toDateTime('2026-04-25 00:00:00', 'UTC')"
+      assert sql =~ "AND bucket <  toDateTime('2026-04-26 00:00:00', 'UTC')"
     end
   end
 

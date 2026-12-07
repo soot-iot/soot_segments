@@ -1,7 +1,14 @@
 defmodule SootSegments.Fingerprint do
   @moduledoc """
   Fingerprint a segment definition into a stable hex SHA-256 of the
-  canonical JSON descriptor. Mirrors `SootTelemetry.Schema.Fingerprint`.
+  canonical JSON descriptor.
+
+  The descriptor covers everything that changes the generated tables or
+  what they hold: name, source stream, granularity, retention, filter,
+  `raw_where`, target prefix, and every dimension and metric in
+  declaration order. Key order inside the descriptor does not change the
+  hash. `SootSegments.Registry` creates a new version whenever the
+  fingerprint changes.
   """
 
   alias SootSegments.Segment.{Dimension, Info, Metric}

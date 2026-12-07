@@ -1,6 +1,7 @@
 defmodule SootSegments.Segment.Dimension do
   @moduledoc """
-  A column the segment rolls up by (`GROUP BY` term).
+  A source column the segment rolls up by (`GROUP BY` term). Stored in
+  the target table as a string.
   """
 
   defstruct [

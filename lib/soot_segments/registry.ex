@@ -9,8 +9,21 @@ defmodule SootSegments.Registry do
   version is moved to `:deprecated`, and `SegmentRow.current_version_id`
   is updated.
 
-  Old MV tables are not dropped; operators decide retention so they can
-  serve historical data from old versions if they want.
+  Re-registering a definition whose version is `:deprecated` (a
+  rollback) promotes that version back to `:current` instead of creating
+  a new one; a `:retired` version is refused with
+  `{:error, :cannot_reuse_retired_version}`.
+
+  The registry only writes these rows. It creates and drops nothing in
+  ClickHouse: the tables and views of old versions stay until an operator
+  removes them, so they can keep serving history.
+
+  A create that fails because another caller registered the same
+  segment a moment earlier is retried from its lookup and returns the
+  other caller's row. That relies on the data layer enforcing the
+  resources' unique identities, which Postgres does and the default ETS
+  resources do not: concurrent first registrations of one segment on ETS
+  can leave duplicate rows.
 
   Resource modules are resolved through `SootSegments.segment_row/0`
   and `SootSegments.segment_version/0` so consumer overrides registered
@@ -21,6 +34,11 @@ defmodule SootSegments.Registry do
   alias SootSegments.Fingerprint
   alias SootSegments.Segment.Info
 
+  # A create that loses a race against another caller registering the
+  # same segment fails on a unique identity. The step is then retried
+  # from its lookup, which finds the winner's row.
+  @attempts 3
+
   @doc "Register or update a single segment module."
   @spec register(module()) ::
           {:ok, %{segment: struct(), version: struct()}}
@@ -30,8 +48,9 @@ defmodule SootSegments.Registry do
     fingerprint = Fingerprint.compute(module)
     descriptor = Fingerprint.descriptor(module)
 
-    with {:ok, version} <- ensure_version(name, fingerprint, descriptor, Info.target(module)),
-         {:ok, segment} <- upsert_segment(module, name, version) do
+    with {:ok, version} <-
+           ensure_version(name, fingerprint, descriptor, Info.target(module), @attempts),
+         {:ok, segment} <- upsert_segment(module, name, version, @attempts) do
       {:ok, %{segment: segment, version: version}}
     end
   end
@@ -53,75 +72,59 @@ defmodule SootSegments.Registry do
     end
   end
 
-  defp ensure_version(name, fingerprint, descriptor, target) do
-    version_module = SootSegments.segment_version()
+  defp ensure_version(name, fingerprint, descriptor, target, attempts) do
+    case version_module().get_by_fingerprint(name, fingerprint, read_opts()) do
+      {:ok, nil} ->
+        retry(create_version(name, fingerprint, descriptor, target), attempts, fn ->
+          ensure_version(name, fingerprint, descriptor, target, attempts - 1)
+        end)
 
-    case version_module.get_by_fingerprint(name, fingerprint,
-           actor: SootSegments.Actors.system(:registry_sync)
-         ) do
       {:ok, %{status: :current} = version} ->
         {:ok, version}
 
       {:ok, %{status: :deprecated} = version} ->
-        deprecate_previous(name)
-        version_module.promote(version, actor: SootSegments.Actors.system(:registry_sync))
+        with :ok <- deprecate_current(name) do
+          version_module().promote(version, opts())
+        end
 
       {:ok, %{status: :retired}} ->
         {:error, :cannot_reuse_retired_version}
 
-      {:error, _} ->
-        create_new_version(name, fingerprint, descriptor, target)
+      {:error, _} = error ->
+        error
     end
   end
 
-  defp create_new_version(name, fingerprint, descriptor, target) do
-    version_module = SootSegments.segment_version()
+  defp create_version(name, fingerprint, descriptor, target) do
+    with {:ok, versions} <- version_module().for_segment(name, opts()),
+         :ok <- deprecate_current(versions) do
+      number = next_version_number(versions)
 
-    {:ok, prior_versions} =
-      version_module.for_segment(name, actor: SootSegments.Actors.system(:registry_sync))
-
-    Enum.each(prior_versions, fn v ->
-      if v.status == :current do
-        version_module.deprecate(v, actor: SootSegments.Actors.system(:registry_sync))
-      end
-    end)
-
-    version = next_version_number(prior_versions)
-
-    case version_module.create(
-           name,
-           version,
-           fingerprint,
-           descriptor,
-           DateTime.utc_now(),
-           %{materialized_target: target <> "_v" <> Integer.to_string(version)},
-           actor: SootSegments.Actors.system(:registry_sync)
-         ) do
-      {:ok, _} = ok ->
-        ok
-
-      {:error, _} = err ->
-        # Concurrent register: another caller may have created the
-        # row for this fingerprint or won the version-number race.
-        # Re-look up by fingerprint and use that row if present.
-        case version_module.get_by_fingerprint(name, fingerprint,
-               actor: SootSegments.Actors.system(:registry_sync)
-             ) do
-          {:ok, %_{} = existing} -> {:ok, existing}
-          _ -> err
-        end
+      version_module().create(
+        name,
+        number,
+        fingerprint,
+        descriptor,
+        DateTime.utc_now(),
+        %{materialized_target: "#{target}_v#{number}"},
+        opts()
+      )
     end
   end
 
-  defp deprecate_previous(name) do
-    version_module = SootSegments.segment_version()
+  defp deprecate_current(name) when is_atom(name) do
+    with {:ok, versions} <- version_module().for_segment(name, opts()) do
+      deprecate_current(versions)
+    end
+  end
 
-    {:ok, versions} =
-      version_module.for_segment(name, actor: SootSegments.Actors.system(:registry_sync))
-
-    Enum.each(versions, fn v ->
-      if v.status == :current do
-        version_module.deprecate(v, actor: SootSegments.Actors.system(:registry_sync))
+  defp deprecate_current(versions) when is_list(versions) do
+    versions
+    |> Enum.filter(&(&1.status == :current))
+    |> Enum.reduce_while(:ok, fn version, :ok ->
+      case version_module().deprecate(version, opts()) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
       end
     end)
   end
@@ -129,31 +132,48 @@ defmodule SootSegments.Registry do
   defp next_version_number([]), do: 1
   defp next_version_number(versions), do: Enum.max(Enum.map(versions, & &1.version)) + 1
 
-  defp upsert_segment(module, name, version) do
-    segment_module = SootSegments.segment_row()
+  defp upsert_segment(module, name, version, attempts) do
+    attrs = %{
+      current_version_id: version.id,
+      target: version.materialized_target,
+      source_stream: Info.source_stream(module),
+      granularity: Info.granularity(module)
+    }
 
-    case segment_module.get_by_name(name, actor: SootSegments.Actors.system(:registry_sync)) do
-      {:ok, %_{} = segment} ->
-        if segment.current_version_id == version.id do
+    case segment_module().get_by_name(name, read_opts()) do
+      {:ok, nil} ->
+        retry(
+          segment_module().create(
+            name,
+            attrs.source_stream,
+            attrs.granularity,
+            attrs.current_version_id,
+            %{target: attrs.target},
+            opts()
+          ),
+          attempts,
+          fn -> upsert_segment(module, name, version, attempts - 1) end
+        )
+
+      {:ok, segment} ->
+        if Map.take(segment, Map.keys(attrs)) == attrs do
           {:ok, segment}
         else
-          Ash.update(
-            segment,
-            %{current_version_id: version.id, target: version.materialized_target},
-            action: :update,
-            actor: SootSegments.Actors.system(:registry_sync)
-          )
+          Ash.update(segment, attrs, [action: :update] ++ opts())
         end
 
-      {:error, _} ->
-        segment_module.create(
-          name,
-          Info.source_stream(module),
-          Info.granularity(module),
-          version.id,
-          %{target: version.materialized_target},
-          actor: SootSegments.Actors.system(:registry_sync)
-        )
+      {:error, _} = error ->
+        error
     end
   end
+
+  defp retry({:ok, _} = ok, _attempts, _again), do: ok
+  defp retry({:error, _}, attempts, again) when attempts > 1, do: again.()
+  defp retry({:error, _} = error, _attempts, _again), do: error
+
+  defp opts, do: [actor: SootSegments.Actors.system(:registry_sync)]
+  defp read_opts, do: [not_found_error?: false] ++ opts()
+
+  defp segment_module, do: SootSegments.segment_row()
+  defp version_module, do: SootSegments.segment_version()
 end

@@ -2,8 +2,9 @@ defmodule SootSegments.Segment.Metric do
   @moduledoc """
   A rollup metric: an aggregation function over a column.
 
-  `aggregation` is the SQL-side function. For `:quantile`, supply `q`
-  (e.g. `q: 0.95`).
+  `aggregation` is the SQL-side function. Every aggregation except
+  `:count` takes a `column`; `:quantile` also takes `q` (e.g. `q: 0.95`)
+  and is computed with ClickHouse's t-digest, so it is approximate.
 
   At MV insert time the renderer uses the `<Fn>State` variant
   (`avgState`, `quantileTDigestState`, …) so partial state can be

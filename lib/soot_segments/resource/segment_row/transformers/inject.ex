@@ -95,7 +95,7 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
            Builder.add_new_action(dsl_state, :update, :update,
              primary?: true,
              require_atomic?: false,
-             accept: [:current_version_id, :target]
+             accept: [:current_version_id, :target, :source_stream, :granularity]
            ),
          {:ok, dsl_state} <-
            Builder.add_new_action(dsl_state, :update, :pause,

@@ -8,18 +8,16 @@ defmodule SootSegments.Query do
         dims: [:device_id]
       )
 
-  Returns the raw SQL string. Running it is the operator's job (via the
-  `:ch` driver, the EMQX SQL bridge, ClickHouse HTTP, etc.).
+  Returns the SQL string. Running it is the caller's job (the `ch`
+  driver, ClickHouse HTTP, …); this library has no ClickHouse client.
 
-  The MV target is resolved by reading the segment's registered
-  `SegmentRow.target`. Callers must register the module first
-  (`SootSegments.Registry.register/1`); pass `target:` explicitly to
-  query a specific historical version.
+  The target table is read from the segment's registered `SegmentRow`,
+  so the module must have been registered
+  (`SootSegments.Registry.register/1`). Pass `target:` to skip the
+  lookup, e.g. to query an older version's table.
 
-  `cinder/2` returns a structure suitable for handing to a Cinder
-  table. The shape is intentionally framework-agnostic: a map with
-  `:sql`, `:params`, `:columns` keys; the operator's Cinder helper
-  consumes it.
+  `cinder/2` returns the same SQL together with a column list, as a
+  plain map (`:sql`, `:columns`) for whatever renders the result.
   """
 
   alias SootSegments.ClickHouse.SQL
@@ -33,16 +31,22 @@ defmodule SootSegments.Query do
   Options:
     * `:from`, `:until` — `DateTime` window. Defaults to the last 24h
       ending now.
-    * `:dims` — subset of dimensions to include. Defaults to all.
+    * `:dims` — subset of dimensions to group by. Defaults to all.
+      Dimensions left out are merged over.
     * `:metrics` — subset of metric names. Defaults to all.
-    * `:target` — override the MV target. Defaults to
-      `<segment>_v<latest>` based on the registered segment row.
+    * `:target` — the table to read. Defaults to the registered
+      segment's current `target`.
+
+  `:from` is inclusive and `:until` exclusive, both compared with the
+  bucket start in UTC at second precision. A `:dims` or `:metrics` entry
+  the segment does not declare raises `ArgumentError`, as does an
+  unregistered segment without `:target`.
   """
   @spec sql(module(), keyword()) :: String.t()
   def sql(module, opts \\ []) do
     {from, until} = window(opts)
 
-    target = Keyword.get(opts, :target, default_target(module))
+    target = Keyword.get_lazy(opts, :target, fn -> default_target(module) end)
     dims = resolve_dimensions(module, opts)
     metrics = resolve_metrics(module, opts)
 
@@ -59,16 +63,18 @@ defmodule SootSegments.Query do
     SELECT
     #{Enum.join(select_lines, ",\n")}
     FROM #{target}
-    WHERE bucket >= #{SQL.quote_value(DateTime.to_iso8601(from))}
-      AND bucket <  #{SQL.quote_value(DateTime.to_iso8601(until))}
+    WHERE bucket >= #{SQL.datetime_literal(from)}
+      AND bucket <  #{SQL.datetime_literal(until)}
     GROUP BY #{group_lines}
     ORDER BY bucket ASC;\
     """
   end
 
   @doc """
-  Cinder-friendly result spec: `{sql, columns}` for an operator-side
-  helper that runs the query and binds the columns to a Cinder table.
+  The SQL of `sql/2` plus the columns it returns, in order. Takes the
+  same options. Column types: `bucket` is `:datetime`, dimensions are
+  `:string`, `:count` metrics `:integer`, every other metric `:float`
+  (`nil` for a bucket with no non-`NULL` input).
 
       %{
         sql: "...",
@@ -99,25 +105,23 @@ defmodule SootSegments.Query do
   defp metric_value_type(%{aggregation: :count}), do: :integer
   defp metric_value_type(_), do: :float
 
-  defp resolve_dimensions(module, opts) do
-    case Keyword.get(opts, :dims) do
-      nil ->
-        Info.dimensions(module)
+  defp resolve_dimensions(module, opts),
+    do: subset(Info.dimensions(module), Keyword.get(opts, :dims), module, "dimension")
 
-      list ->
-        wanted = MapSet.new(list)
-        Enum.filter(Info.dimensions(module), &MapSet.member?(wanted, &1.name))
-    end
-  end
+  defp resolve_metrics(module, opts),
+    do: subset(Info.metrics(module), Keyword.get(opts, :metrics), module, "metric")
 
-  defp resolve_metrics(module, opts) do
-    case Keyword.get(opts, :metrics) do
-      nil ->
-        Info.metrics(module)
+  defp subset(declared, nil, _module, _kind), do: declared
 
-      list ->
-        wanted = MapSet.new(list)
-        Enum.filter(Info.metrics(module), &MapSet.member?(wanted, &1.name))
+  defp subset(declared, wanted, module, kind) do
+    case wanted -- Enum.map(declared, & &1.name) do
+      [] ->
+        Enum.filter(declared, &(&1.name in wanted))
+
+      unknown ->
+        raise ArgumentError,
+              "#{inspect(module)} declares no #{kind} named " <>
+                Enum.map_join(unknown, ", ", &inspect/1)
     end
   end
 

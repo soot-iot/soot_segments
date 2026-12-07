@@ -1,6 +1,7 @@
 defmodule SootSegments.MixTasksTest do
   use ExUnit.Case, async: false
 
+  alias SootSegments.ClickHouse.SQL
   alias SootSegments.{Registry, SegmentVersion}
   alias SootSegments.Test.Factories
 
@@ -37,9 +38,91 @@ defmodule SootSegments.MixTasksTest do
     test "errors out without --segment" do
       out = Path.join(@tmp, "x.sql")
 
-      assert_raise Mix.Error, fn ->
+      assert_raise Mix.Error, ~r/at least one --segment/, fn ->
         Mix.Tasks.SootSegments.GenMigrations.run(["--out", out])
       end
+    end
+
+    test "errors out without --out" do
+      assert_raise Mix.Error, "--out is required", fn ->
+        Mix.Tasks.SootSegments.GenMigrations.run([
+          "--segment",
+          "SootSegments.Test.Fixtures.VibrationP95"
+        ])
+      end
+    end
+
+    test "rejects a module that is not a segment" do
+      assert_raise Mix.Error, ~r/Enum is not a segment/, fn ->
+        Mix.Tasks.SootSegments.GenMigrations.run([
+          "--out",
+          Path.join(@tmp, "x.sql"),
+          "--segment",
+          "Enum"
+        ])
+      end
+    end
+
+    test "--source-table replaces the telemetry_<stream> default" do
+      out = Path.join(@tmp, "src.sql")
+
+      Mix.Tasks.SootSegments.GenMigrations.run([
+        "--out",
+        out,
+        "--source-table",
+        "raw_power",
+        "--segment",
+        "SootSegments.Test.Fixtures.PowerDaily"
+      ])
+
+      assert File.read!(out) =~ "\nFROM raw_power\n"
+    end
+
+    test "--source-table is refused with more than one segment" do
+      assert_raise Mix.Error, ~r/--source-table applies to one segment/, fn ->
+        Mix.Tasks.SootSegments.GenMigrations.run([
+          "--out",
+          Path.join(@tmp, "x.sql"),
+          "--source-table",
+          "raw",
+          "--segment",
+          "SootSegments.Test.Fixtures.PowerDaily",
+          "--segment",
+          "SootSegments.Test.Fixtures.VibrationP95"
+        ])
+      end
+    end
+
+    test "goes through the configured SegmentRow / SegmentVersion resources" do
+      Application.put_env(:soot_segments, :segment_row, SootSegments.Test.CustomSegmentRow)
+
+      Application.put_env(
+        :soot_segments,
+        :segment_version,
+        SootSegments.Test.CustomSegmentVersion
+      )
+
+      on_exit(fn ->
+        Application.delete_env(:soot_segments, :segment_row)
+        Application.delete_env(:soot_segments, :segment_version)
+      end)
+
+      Mix.Tasks.SootSegments.GenMigrations.run([
+        "--out",
+        Path.join(@tmp, "custom.sql"),
+        "--segment",
+        "SootSegments.Test.Fixtures.PowerDaily"
+      ])
+
+      actor = SootSegments.Actors.system(:registry_sync)
+
+      assert {:ok, %{target: "segment_power_daily_v1"}} =
+               SootSegments.Test.CustomSegmentRow.get_by_name(:power_daily, actor: actor)
+
+      assert {:ok, [_]} =
+               SootSegments.Test.CustomSegmentVersion.for_segment(:power_daily, actor: actor)
+
+      assert {:error, _} = SootSegments.SegmentRow.get_by_name(:power_daily, actor: actor)
     end
 
     test "--database produces fully-qualified table names" do
@@ -112,20 +195,78 @@ defmodule SootSegments.MixTasksTest do
 
       body = File.read!(out)
       assert body =~ "INSERT INTO segment_vibration_p95_v1"
-      assert body =~ "FROM telemetry_vibration"
-      assert body =~ "ts >= '2026-01-01T00:00:00Z'"
+      assert body =~ "-- From: 2026-01-01T00:00:00Z"
+      assert body =~ "FROM (SELECT * FROM telemetry_vibration WHERE tenant_id = 'acme'"
+      assert body =~ "ts >= toDateTime64('2026-01-01 00:00:00.000000', 6, 'UTC')"
+    end
+
+    test "--until defaults to the registered version's date_floor" do
+      out = Path.join(@tmp, "backfill.sql")
+      {:ok, %{version: version}} = Registry.register(SootSegments.Test.Fixtures.VibrationP95)
+
+      Mix.Tasks.SootSegments.GenBackfill.run([
+        "--out",
+        out,
+        "--segment",
+        "SootSegments.Test.Fixtures.VibrationP95"
+      ])
+
+      body = File.read!(out)
+      assert body =~ "-- From: (beginning)"
+      assert body =~ "-- Until: #{DateTime.to_iso8601(version.date_floor)}"
+      assert body =~ "AND ts < #{SQL.datetime64_literal(version.date_floor)})"
+      refute body =~ "ts >="
+    end
+
+    test "--until, --database and --source-table are honoured" do
+      out = Path.join(@tmp, "backfill.sql")
+
+      Mix.Tasks.SootSegments.GenBackfill.run([
+        "--out",
+        out,
+        "--segment",
+        "SootSegments.Test.Fixtures.PowerDaily",
+        "--until",
+        "2026-02-01T00:00:00+01:00",
+        "--database",
+        "iot",
+        "--source-table",
+        "raw_power"
+      ])
+
+      body = File.read!(out)
+      assert body =~ "INSERT INTO iot.segment_power_daily_v1"
+
+      assert body =~
+               "FROM (SELECT * FROM iot.raw_power WHERE " <>
+                 "ts < toDateTime64('2026-01-31 23:00:00.000000', 6, 'UTC'))"
+    end
+
+    test "rejects a --from that is not an ISO 8601 timestamp" do
+      assert_raise Mix.Error, ~r/--from must be an ISO 8601 timestamp/, fn ->
+        Mix.Tasks.SootSegments.GenBackfill.run([
+          "--out",
+          Path.join(@tmp, "x.sql"),
+          "--segment",
+          "SootSegments.Test.Fixtures.VibrationP95",
+          "--from",
+          "2026-01-01"
+        ])
+      end
+
+      refute File.exists?(Path.join(@tmp, "x.sql"))
     end
 
     test "errors out without --segment" do
       out = Path.join(@tmp, "x.sql")
 
-      assert_raise KeyError, fn ->
+      assert_raise Mix.Error, "--segment is required", fn ->
         Mix.Tasks.SootSegments.GenBackfill.run(["--out", out])
       end
     end
 
     test "errors out without --out" do
-      assert_raise KeyError, fn ->
+      assert_raise Mix.Error, "--out is required", fn ->
         Mix.Tasks.SootSegments.GenBackfill.run([
           "--segment",
           "SootSegments.Test.Fixtures.VibrationP95"

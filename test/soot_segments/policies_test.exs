@@ -44,6 +44,37 @@ defmodule SootSegments.PoliciesTest do
     end
   end
 
+  describe "a consumer resource using the SootSegments.DefaultPolicies fragment" do
+    alias SootSegments.Test.CustomSegmentRow
+
+    test "has the policy authorizer" do
+      assert Ash.Policy.Authorizer in Ash.Resource.Info.authorizers(CustomSegmentRow)
+    end
+
+    test "admits :registry_sync and an admin, and nobody else" do
+      create = fn opts ->
+        CustomSegmentRow.create(:custom, :vibration, :hour, Ash.UUID.generate(), %{}, opts)
+      end
+
+      assert {:error, %Ash.Error.Forbidden{}} = create.([])
+      assert {:error, %Ash.Error.Forbidden{}} = create.(actor: %{role: :user})
+      assert {:ok, row} = create.(actor: Actors.system(:registry_sync))
+
+      assert {:ok, _} = CustomSegmentRow.pause(row, actor: Actors.admin())
+      assert {:error, %Ash.Error.Forbidden{}} = CustomSegmentRow.retire(row, actor: nil)
+      assert {:error, %Ash.Error.Forbidden{}} = Ash.read(CustomSegmentRow)
+      assert {:ok, [_]} = Ash.read(CustomSegmentRow, actor: Actors.admin("acme"))
+    end
+  end
+
+  describe "writes on the library resources" do
+    test "are forbidden without an actor", %{segment: seg, version: ver} do
+      assert {:error, %Ash.Error.Forbidden{}} = SootSegments.SegmentRow.retire(seg)
+      assert {:error, %Ash.Error.Forbidden{}} = SootSegments.SegmentVersion.deprecate(ver)
+      assert {:error, %Ash.Error.Forbidden{}} = Ash.destroy(seg)
+    end
+  end
+
   describe "SootSegments.SegmentVersion" do
     test ":registry_sync can read", %{version: ver} do
       assert {:ok, ^ver} =

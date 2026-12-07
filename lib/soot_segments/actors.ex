@@ -7,8 +7,7 @@ defmodule SootSegments.Actors do
   Reads from `SootSegments.Query` use the same part for the
   registry-side lookup that backs querying.
 
-  See umbrella `soot/POLICY-SPEC.md` for the cross-library actor
-  contract.
+  `SootSegments.DefaultPolicies` is what admits these actors.
   """
 
   alias SootSegments.Actors.System
@@ -31,10 +30,9 @@ defmodule SootSegments.Actors do
   @doc """
   Build a stand-in admin actor for tests.
 
-  SegmentRow and SegmentVersion library defaults have no `tenant_id`
-  column, so the admin policy uses `authorize_if always()` and
-  `tenant_id` is informational only. Operators who add `tenant_id`
-  to their override resource can layer a tighter rule.
+  `SegmentRow` and `SegmentVersion` have no `tenant_id` attribute, so
+  the default policies admit any `role: :admin` actor and a `tenant_id`
+  on it is informational only.
   """
   @spec admin() :: %{role: :admin}
   def admin, do: %{role: :admin}

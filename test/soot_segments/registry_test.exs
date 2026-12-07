@@ -67,6 +67,33 @@ defmodule SootSegments.RegistryTest do
       assert seg_v2.target == v2.materialized_target
     end
 
+    test "a changed source stream or granularity reaches the SegmentRow" do
+      defmodule VibrationDaily do
+        @moduledoc false
+        use SootSegments.Segment.Definition
+
+        segment do
+          name :vibration_p95
+          source_stream :vibration_raw
+          granularity :day
+
+          metrics do
+            metric :samples, :count
+          end
+        end
+      end
+
+      {:ok, %{segment: before}} = Registry.register(VibrationP95)
+      assert {before.source_stream, before.granularity} == {:vibration, :hour}
+
+      {:ok, %{segment: changed}} = Registry.register(VibrationDaily)
+      assert changed.id == before.id
+      assert {changed.source_stream, changed.granularity} == {:vibration_raw, :day}
+
+      assert {:ok, stored} = SegmentRow.get_by_name(:vibration_p95, authorize?: false)
+      assert {stored.source_stream, stored.granularity} == {:vibration_raw, :day}
+    end
+
     test "re-registering a deprecated fingerprint promotes it back to current" do
       {:ok, %{version: v1}} = Registry.register(VibrationP95)
       {:ok, %{version: v2}} = Registry.register(VibrationP95V2)
@@ -88,6 +115,55 @@ defmodule SootSegments.RegistryTest do
       {:ok, _} = SegmentVersion.retire(v1, authorize?: false)
 
       assert {:error, :cannot_reuse_retired_version} = Registry.register(VibrationP95)
+    end
+  end
+
+  describe "configured resources" do
+    alias SootSegments.Test.{CustomSegmentRow, CustomSegmentVersion}
+
+    setup do
+      Application.put_env(:soot_segments, :segment_row, CustomSegmentRow)
+      Application.put_env(:soot_segments, :segment_version, CustomSegmentVersion)
+
+      on_exit(fn ->
+        Application.delete_env(:soot_segments, :segment_row)
+        Application.delete_env(:soot_segments, :segment_version)
+      end)
+    end
+
+    test "register/1 and Query.sql/2 use the modules from config" do
+      {:ok, %{segment: segment, version: version}} = Registry.register(VibrationP95)
+      {:ok, _} = Registry.register(VibrationP95V2)
+
+      assert %CustomSegmentRow{} = segment
+      assert %CustomSegmentVersion{} = version
+      assert {:ok, []} = Ash.read(SegmentRow, authorize?: false)
+      assert {:ok, []} = Ash.read(SegmentVersion, authorize?: false)
+
+      assert SootSegments.Query.sql(VibrationP95V2) =~ "FROM segment_vibration_p95_v2"
+    end
+
+    # ETS has no unique indexes, so a real race cannot be staged on it.
+    # `LoseRace` writes the competing row at the point where a second
+    # caller's row would appear.
+    test "a version create that loses a race returns the winner's row" do
+      SootSegments.Test.LoseRace.arm(CustomSegmentVersion)
+
+      assert {:ok, %{segment: segment, version: version}} = Registry.register(PowerDaily)
+
+      assert {:ok, [only]} = CustomSegmentVersion.for_segment(:power_daily, authorize?: false)
+      assert version.id == only.id
+      assert segment.current_version_id == only.id
+    end
+
+    test "a segment create that loses a race updates the winner's row" do
+      SootSegments.Test.LoseRace.arm(CustomSegmentRow)
+
+      assert {:ok, %{segment: segment, version: version}} = Registry.register(PowerDaily)
+
+      assert {:ok, [only]} = Ash.read(CustomSegmentRow, authorize?: false)
+      assert segment.id == only.id
+      assert only.current_version_id == version.id
     end
   end
 

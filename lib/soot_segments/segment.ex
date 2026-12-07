@@ -28,15 +28,23 @@ defmodule SootSegments.Segment do
 
   Granularity → time-bucket function used in the MV `GROUP BY`:
 
-      :minute → toStartOfMinute(ts)
-      :five_minute → toStartOfFiveMinute(ts)
-      :hour   → toStartOfHour(ts)
-      :day    → toStartOfDay(ts)
+      :minute      → toStartOfMinute(ts, 'UTC')
+      :five_minute → toStartOfFiveMinute(ts, 'UTC')
+      :hour        → toStartOfHour(ts, 'UTC')
+      :day         → toStartOfDay(ts, 'UTC')
 
   `filter` accepts a keyword list of column-value equality pairs. For
-  more complex predicates, use `raw_where: "device_id LIKE 'TEMP-%'"` —
+  more complex predicates, use `raw_where "device_id LIKE 'TEMP-%'"` —
   the contents are inserted verbatim, so operators are responsible for
-  trusting that input.
+  trusting that input. Both are evaluated against the source table's
+  columns.
+
+  `retention` is a single `days:` / `months:` / `years:` pair and
+  becomes a TTL on the target table. `target` replaces the default
+  `segment_<name>` table-name prefix.
+
+  `SootSegments.Segment.Transformers.ValidateDefinition` lists the
+  declarations that are rejected at compile time.
   """
 
   @granularities [:minute, :five_minute, :hour, :day]
@@ -46,7 +54,11 @@ defmodule SootSegments.Segment do
     target: SootSegments.Segment.Dimension,
     args: [:name],
     schema: [
-      name: [type: :atom, required: true]
+      name: [
+        type: :atom,
+        required: true,
+        doc: "Source column to group by. Stored as a string; `NULL` becomes `''`."
+      ]
     ]
   }
 
@@ -61,18 +73,23 @@ defmodule SootSegments.Segment do
     target: SootSegments.Segment.Metric,
     args: [:name, :aggregation],
     schema: [
-      name: [type: :atom, required: true],
+      name: [
+        type: :atom,
+        required: true,
+        doc: "Metric name: the column a query returns. Its state column is `<name>_state`."
+      ],
       aggregation: [
         type: {:one_of, SootSegments.Segment.Metric.aggregations()},
         required: true
       ],
       column: [
         type: :atom,
-        doc: "Column to aggregate. Required for every aggregation except `:count`."
+        doc:
+          "Numeric source column to aggregate (cast to `Float64`). Required for every aggregation except `:count`, which takes none."
       ],
       q: [
         type: :float,
-        doc: "Quantile in (0, 1); used only with aggregation: :quantile."
+        doc: "Quantile strictly between 0 and 1. Required for `:quantile`, rejected otherwise."
       ]
     ]
   }
@@ -102,7 +119,8 @@ defmodule SootSegments.Segment do
       retention: [
         type: :keyword_list,
         default: [],
-        doc: "Optional retention hint, e.g. `[months: 24]`. Becomes a TTL on the target table."
+        doc:
+          "How long rolled-up rows are kept: a single `days:`, `months:` or `years:` pair, e.g. `[months: 24]`. Becomes a TTL on the target table. Empty means no TTL."
       ],
       filter: [
         type: :keyword_list,
@@ -116,12 +134,15 @@ defmodule SootSegments.Segment do
       ],
       target: [
         type: :string,
-        doc: "Optional override for the materialized-view table name."
+        doc:
+          "Prefix of the target table name; the version suffix `_v<n>` is appended. Defaults to `segment_<name>`."
       ]
     ]
   }
 
-  use Spark.Dsl.Extension, sections: [@segment]
+  use Spark.Dsl.Extension,
+    sections: [@segment],
+    transformers: [SootSegments.Segment.Transformers.ValidateDefinition]
 
   @doc "All granularities accepted by the DSL."
   @spec granularities() :: [atom()]

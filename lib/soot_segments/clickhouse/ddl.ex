@@ -10,12 +10,27 @@ defmodule SootSegments.ClickHouse.DDL do
     2. The **materialized view** reads from the source telemetry table
        and writes `<Fn>State` rows into the target.
 
-  Tables are named `<target>_v<version>` (the registry stamps that into
-  `materialized_target`); MVs are named `<target>_v<version>_mv`.
+  The functions here are pure: they never read the registry. The target
+  table name defaults to `<target>_v1` (`SootSegments.Segment.Info.target/1`
+  plus the first version suffix); pass `target:` with the registered
+  version's `materialized_target` to render any other version, which is
+  what the mix tasks do. The MV is named `<target table>_mv`.
 
-  Source-table conventions follow `soot_telemetry`'s default naming:
-  `telemetry_<source_stream>`. Override via `:source_table` if your
-  deployment differs.
+  The source table defaults to `telemetry_<source_stream>`, the name
+  `SootTelemetry.ClickHouse.DDL` gives a stream's table. Override it with
+  `:source_table`. The source must have a `ts` column (`DateTime` or
+  `DateTime64`), which every bucket is cut from.
+
+  ## Column handling
+
+    * `bucket` is `DateTime('UTC')`, cut with `toStartOf…(ts, 'UTC')`.
+    * A dimension is stored as `LowCardinality(String)`: the source value
+      goes through `toString`, and `NULL` becomes `''`.
+    * A metric's column is cast to `Nullable(Float64)` before it is
+      aggregated; see `SootSegments.ClickHouse.SQL`.
+    * The segment's `filter` / `raw_where` is applied in a subquery over
+      the source table, so it always sees the source columns and never
+      the converted dimension of the same name.
   """
 
   alias SootSegments.ClickHouse.SQL
@@ -23,45 +38,58 @@ defmodule SootSegments.ClickHouse.DDL do
 
   @doc """
   Combined `CREATE TABLE` + `CREATE MATERIALIZED VIEW` for a single
-  segment module. Targets the segment's *current* version target.
+  segment module.
+
+  Options:
+
+    * `:target` — target table name. Defaults to `<target>_v1`.
+    * `:source_table` — source table name. Defaults to
+      `telemetry_<source_stream>`.
+    * `:database` — database to qualify all three object names with.
   """
   @spec create_view(module(), keyword()) :: String.t()
   def create_view(module, opts \\ []) do
-    target = Keyword.get(opts, :target, default_target(module, opts))
-    source_table = Keyword.get(opts, :source_table, default_source(module))
+    target = Keyword.get_lazy(opts, :target, fn -> default_target(module) end)
+    source_table = Keyword.get_lazy(opts, :source_table, fn -> default_source(module) end)
     db = Keyword.get(opts, :database)
 
     create_table(module, target, db) <>
       "\n\n" <>
-      create_mv(module, target, source_table, db, opts)
+      create_mv(module, target, source_table, db)
   end
 
   @doc """
-  Render the backfill `INSERT INTO … SELECT` statement.
+  Render the backfill `INSERT INTO … SELECT` statement, which
+  re-aggregates rows already in the source table into the target.
 
-  `from` is a `DateTime` (or any value rendered by `SQL.quote_value/1`)
-  marking the lower bound of the source data the operator wants
-  re-aggregated.
+  `from` is the inclusive lower bound on the source `ts` (`nil` for no
+  lower bound).
+
+  Options are those of `create_view/2`, plus:
+
+    * `:until` — exclusive upper bound on `ts`. The materialized view
+      aggregates every row inserted after it was created, so a backfill
+      without an upper bound counts those rows a second time. Pass the
+      moment the view started collecting.
   """
   @spec backfill_sql(module(), DateTime.t() | nil, keyword()) :: String.t()
   def backfill_sql(module, from \\ nil, opts \\ []) do
-    target = Keyword.get(opts, :target, default_target(module, opts))
-    source_table = Keyword.get(opts, :source_table, default_source(module))
+    target = Keyword.get_lazy(opts, :target, fn -> default_target(module) end)
+    source_table = Keyword.get_lazy(opts, :source_table, fn -> default_source(module) end)
     db = Keyword.get(opts, :database)
 
-    target_full = qualify(target, db)
-    source_full = qualify(source_table, db)
-
-    select_cols = select_state_cols(module)
-
-    where = where_with_floor(module, from)
+    window =
+      [
+        from && "ts >= " <> SQL.datetime64_literal(from),
+        opts[:until] && "ts < " <> SQL.datetime64_literal(opts[:until])
+      ]
+      |> Enum.filter(& &1)
 
     """
-    INSERT INTO #{target_full}
+    INSERT INTO #{qualify(target, db)}
     SELECT
-    #{select_cols}
-    FROM #{source_full}
-    #{where}
+    #{select_state_cols(module)}
+    FROM #{source_expr(module, qualify(source_table, db), window)}
     GROUP BY #{group_by_cols(module)};\
     """
   end
@@ -69,25 +97,16 @@ defmodule SootSegments.ClickHouse.DDL do
   @doc "Render `CREATE TABLE` for the segment's target."
   @spec create_table(module(), String.t(), String.t() | nil) :: String.t()
   def create_table(module, target, db \\ nil) do
-    target_full = qualify(target, db)
-    bucket_col = bucket_column_def(module)
-    dim_lines = dimension_columns(module)
-    metric_lines = metric_state_columns(module)
-
     columns =
-      [bucket_col | dim_lines ++ metric_lines]
+      ["bucket DateTime('UTC')" | dimension_columns(module) ++ metric_state_columns(module)]
       |> Enum.map_join(",\n", &("    " <> &1))
 
-    order_by =
-      ["bucket" | Enum.map(Info.dimensions(module), &Atom.to_string(&1.name))]
-      |> Enum.join(", ")
-
     base = """
-    CREATE TABLE IF NOT EXISTS #{target_full} (
+    CREATE TABLE IF NOT EXISTS #{qualify(target, db)} (
     #{columns}
     )
     ENGINE = AggregatingMergeTree
-    ORDER BY (#{order_by})\
+    ORDER BY (#{group_by_cols(module)})\
     """
 
     base
@@ -96,39 +115,21 @@ defmodule SootSegments.ClickHouse.DDL do
   end
 
   @doc "Render `CREATE MATERIALIZED VIEW` for the segment."
-  @spec create_mv(module(), String.t(), String.t(), String.t() | nil, keyword()) :: String.t()
-  def create_mv(module, target, source_table, db \\ nil, _opts \\ []) do
-    target_full = qualify(target, db)
-    source_full = qualify(source_table, db)
-    mv_name = mv_name(target)
-    mv_full = qualify(mv_name, db)
-
-    select_cols = select_state_cols(module)
-    group_by = group_by_cols(module)
-    where = SQL.where_clause(Info.filter(module), Info.raw_where(module))
-
-    body = """
-    CREATE MATERIALIZED VIEW IF NOT EXISTS #{mv_full}
-    TO #{target_full}
-    AS SELECT
-    #{select_cols}
-    FROM #{source_full}\
+  @spec create_mv(module(), String.t(), String.t(), String.t() | nil) :: String.t()
+  def create_mv(module, target, source_table, db \\ nil) do
     """
-
-    body =
-      case where do
-        "" -> body
-        clause -> body <> "\n" <> clause
-      end
-
-    body <> "\nGROUP BY " <> group_by <> ";"
+    CREATE MATERIALIZED VIEW IF NOT EXISTS #{qualify(target <> "_mv", db)}
+    TO #{qualify(target, db)}
+    AS SELECT
+    #{select_state_cols(module)}
+    FROM #{source_expr(module, qualify(source_table, db), [])}
+    GROUP BY #{group_by_cols(module)};\
+    """
   end
 
   # ─── helpers ──────────────────────────────────────────────────────────
 
-  defp default_target(module, opts) do
-    Keyword.get_lazy(opts, :default_target, fn -> Info.target(module) <> "_v1" end)
-  end
+  defp default_target(module), do: Info.target(module) <> "_v1"
 
   defp default_source(module),
     do: "telemetry_" <> Atom.to_string(Info.source_stream(module))
@@ -136,75 +137,47 @@ defmodule SootSegments.ClickHouse.DDL do
   defp qualify(table, nil), do: table
   defp qualify(table, db), do: "#{db}.#{table}"
 
-  defp mv_name(target), do: target <> "_mv"
-
-  defp bucket_column_def(_module), do: "bucket DateTime"
-
   defp dimension_columns(module) do
-    Info.dimensions(module)
-    |> Enum.map(fn dim ->
-      Atom.to_string(dim.name) <> " LowCardinality(String)"
-    end)
+    Enum.map(Info.dimensions(module), &"#{&1.name} LowCardinality(String)")
   end
 
   defp metric_state_columns(module) do
-    Info.metrics(module)
-    |> Enum.map(fn metric ->
-      Atom.to_string(metric.name) <> "_state " <> SQL.state_type(metric)
-    end)
+    Enum.map(Info.metrics(module), &"#{&1.name}_state #{SQL.state_type(&1)}")
   end
 
   defp select_state_cols(module) do
-    bucket_expr = "    #{SQL.bucket_fn(Info.granularity(module))}(ts) AS bucket"
+    bucket = "#{SQL.bucket_expr(Info.granularity(module))} AS bucket"
+    dims = Enum.map(Info.dimensions(module), &SQL.dimension_expr(&1.name))
+    metrics = Enum.map(Info.metrics(module), &"#{SQL.state_expr(&1)} AS #{&1.name}_state")
 
-    dim_exprs =
-      Info.dimensions(module)
-      |> Enum.map(fn d -> "    " <> Atom.to_string(d.name) end)
-
-    metric_exprs =
-      Info.metrics(module)
-      |> Enum.map(fn m ->
-        "    " <> SQL.state_expr(m) <> " AS " <> Atom.to_string(m.name) <> "_state"
-      end)
-
-    [bucket_expr | dim_exprs ++ metric_exprs]
-    |> Enum.join(",\n")
+    Enum.map_join([bucket | dims ++ metrics], ",\n", &("    " <> &1))
   end
 
   defp group_by_cols(module) do
-    ["bucket" | Enum.map(Info.dimensions(module), &Atom.to_string(&1.name))]
-    |> Enum.join(", ")
+    Enum.map_join(["bucket" | Enum.map(Info.dimensions(module), & &1.name)], ", ", &to_string/1)
   end
 
-  defp where_with_floor(module, from) do
-    floor_clause =
-      case from do
-        nil -> nil
-        %DateTime{} = dt -> "ts >= " <> SQL.quote_value(DateTime.to_iso8601(dt))
-        other -> "ts >= " <> SQL.quote_value(other)
-      end
+  # The filter runs in a subquery so its column references resolve to
+  # the source table. In the outer SELECT a dimension alias shadows the
+  # source column of the same name (ClickHouse substitutes aliases in
+  # WHERE), which would turn `fw IS NULL` into `ifNull(…) IS NULL`.
+  defp source_expr(module, source, window) do
+    where = SQL.where_clause(Info.filter(module), Info.raw_where(module))
 
-    eq_filter = SQL.where_clause(Info.filter(module), Info.raw_where(module))
-
-    case {floor_clause, eq_filter} do
-      {nil, ""} -> ""
-      {nil, where} -> where
-      {floor, ""} -> "WHERE " <> floor
-      {floor, where} -> where <> " AND " <> floor
+    case {where, window} do
+      {"", []} -> source
+      {"", window} -> "(SELECT * FROM #{source} WHERE #{Enum.join(window, " AND ")})"
+      {where, window} -> "(SELECT * FROM #{source} #{Enum.join([where | window], " AND ")})"
     end
   end
 
   defp append_ttl(sql, nil), do: sql
   defp append_ttl(sql, expr), do: sql <> "\nTTL " <> expr
 
+  # The segment verifier guarantees a single `days:` / `months:` /
+  # `years:` pair when retention is set.
   defp ttl_from_retention([]), do: nil
-
-  defp ttl_from_retention(retention) when is_list(retention) do
-    case retention do
-      [{:days, n}] -> "bucket + INTERVAL #{n} DAY"
-      [{:months, n}] -> "bucket + INTERVAL #{n} MONTH"
-      [{:years, n}] -> "bucket + INTERVAL #{n} YEAR"
-      _ -> nil
-    end
-  end
+  defp ttl_from_retention(days: n), do: "bucket + INTERVAL #{n} DAY"
+  defp ttl_from_retention(months: n), do: "bucket + INTERVAL #{n} MONTH"
+  defp ttl_from_retention(years: n), do: "bucket + INTERVAL #{n} YEAR"
 end

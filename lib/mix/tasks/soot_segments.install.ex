@@ -30,8 +30,9 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
 
     Each generated module applies the matching
     `SootSegments.Resource.<Name>` extension which contributes the
-    schema (attributes, identities, lifecycle actions). The modules
-    are then registered in `config/config.exs` under
+    schema (attributes, identities, lifecycle actions), and the
+    `SootSegments.DefaultPolicies` fragment which contributes the
+    policies. The modules are then registered in `config/config.exs` under
     `:soot_segments, segment_row:` / `:soot_segments, segment_version:`
     so the rest of soot_segments picks them up at boot. Operators
     own the generated files post-install — edit the `postgres do … end`
@@ -42,9 +43,13 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
     behind the scenes; operators interact with it via the registry
     API and `mix soot_segments.gen_migrations`.
 
-    Composed by `mix soot.install`; can also be run standalone.
+    The installer also adds `:soot_segments` to the formatter's
+    `import_deps` (so `segment do … end` blocks format without
+    parentheses) and sets `config :ash, default_string_length_count:
+    :codepoints` when the host has not chosen a value, which Ash needs
+    to compile resources.
 
-    See `GENERATOR-SPEC.md` in the `soot` package for the full design.
+    Composed by `mix soot.install`; can also be run standalone.
 
     ## Example
 
@@ -54,8 +59,6 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
 
     ## Options
 
-      * `--example` — accepted for parity with the other Soot
-        installers; currently a no-op for `soot_segments`.
       * `--yes` — answer yes to dependency-fetching prompts.
     """
   end
@@ -90,9 +93,9 @@ if Code.ensure_loaded?(Igniter) do
         example: __MODULE__.Docs.example(),
         only: nil,
         composes: ["ash_postgres.install"],
-        schema: [example: :boolean, yes: :boolean],
-        defaults: [example: false, yes: false],
-        aliases: [y: :yes, e: :example]
+        schema: [yes: :boolean],
+        defaults: [yes: false],
+        aliases: [y: :yes]
       }
     end
 
@@ -101,6 +104,7 @@ if Code.ensure_loaded?(Igniter) do
       igniter
       |> Igniter.Project.Formatter.import_dep(:soot_segments)
       |> register_domain()
+      |> configure_ash()
       |> compose_ash_postgres()
       |> generate_consumer_resources()
       |> register_consumer_resources()
@@ -119,6 +123,18 @@ if Code.ensure_loaded?(Igniter) do
         updater: fn list ->
           Igniter.Code.List.prepend_new_to_list(list, SootSegments.Domain)
         end
+      )
+    end
+
+    # Ash >= 3.39 refuses to compile resources unless the host picks how
+    # string length is counted. Leaves an existing choice alone.
+    defp configure_ash(igniter) do
+      Igniter.Project.Config.configure_new(
+        igniter,
+        "config.exs",
+        :ash,
+        [:default_string_length_count],
+        :codepoints
       )
     end
 
@@ -181,8 +197,9 @@ if Code.ensure_loaded?(Igniter) do
       `mix soot_segments.install`. Operators own this file — edit the
       `postgres do … end` block, add domain-specific actions, etc. as
       needed. The schema (attributes, identities, lifecycle actions)
-      comes from the `#{inspect(spec.extension)}` extension.
-      Registered via
+      comes from the `#{inspect(spec.extension)}` extension and the
+      policies from the `SootSegments.DefaultPolicies` fragment; see its
+      docs for how to add to or replace them. Registered via
       `config :soot_segments, #{spec.config_key}: #{inspect(module)}`.
       \"\"\"
 
@@ -191,23 +208,12 @@ if Code.ensure_loaded?(Igniter) do
         domain: SootSegments.Domain,
         data_layer: AshPostgres.DataLayer,
         authorizers: [Ash.Policy.Authorizer],
-        extensions: [#{inspect(spec.extension)}]
+        extensions: [#{inspect(spec.extension)}],
+        fragments: [SootSegments.DefaultPolicies]
 
       postgres do
         table "#{spec.table}"
         repo #{inspect(repo)}
-      end
-
-      # Default policies (POLICY-SPEC §4.1).
-      policies do
-        bypass actor_attribute_equals(:role, :admin) do
-          authorize_if always()
-        end
-
-        policy always() do
-          access_type :strict
-          authorize_if actor_attribute_equals(:part, :registry_sync)
-        end
       end
       """
     end
@@ -249,7 +255,7 @@ else
     def run(_argv) do
       Mix.shell().error("""
       The task `soot_segments.install` requires igniter. Add
-      `{:igniter, "~> 0.6"}` to your project deps and try again, or
+      `{:igniter, "~> 0.9"}` to your project deps and try again, or
       invoke via:
 
           mix igniter.install soot_segments
