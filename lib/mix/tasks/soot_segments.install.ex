@@ -92,6 +92,10 @@ if Code.ensure_loaded?(Igniter) do
         group: :soot,
         example: __MODULE__.Docs.example(),
         only: nil,
+        # Fetched (and its own installer run) before this task's body, so
+        # a project that only has `:soot_segments` ends up with the Repo
+        # the generated resources name.
+        installs: [{:ash_postgres, "~> 2.6"}],
         composes: ["ash_postgres.install"],
         schema: [yes: :boolean],
         defaults: [yes: false],
@@ -140,17 +144,27 @@ if Code.ensure_loaded?(Igniter) do
       )
     end
 
-    # `ash_postgres.install` handles the `:ash_postgres` dep, the Repo
-    # module, the `:ecto_repos` config, and dev/test/runtime DB URLs.
-    # Threading `--yes` through keeps the install non-interactive when
-    # the parent installer is running with `-y`. The third-arg fallback
-    # is a no-op so the installer's own test suite (which runs without
-    # ash_postgres in deps) can still exercise the rest of the
-    # pipeline; in real consumer projects `ash_postgres.install` is
-    # available because the parent `mix igniter.install` resolves it.
+    # `ash_postgres.install` handles the Repo module, the `:ecto_repos`
+    # config, and dev/test/runtime DB URLs. `mix igniter.install
+    # soot_segments` fetches `:ash_postgres` first (`installs:` above),
+    # so the task is there. Run directly (`mix soot_segments.install`)
+    # in a project without `:ash_postgres` it is not, and the generated
+    # resources would not compile: say so instead of staying silent.
     defp compose_ash_postgres(igniter) do
       argv = if igniter.args.options[:yes], do: ["--yes"], else: []
-      Igniter.compose_task(igniter, "ash_postgres.install", argv, & &1)
+
+      Igniter.compose_task(igniter, "ash_postgres.install", argv, fn igniter ->
+        Igniter.add_warning(igniter, """
+        :ash_postgres is not a dependency of this project, so `ash_postgres.install`
+        could not run: there is no Repo, and the generated SegmentRow / SegmentVersion
+        (AshPostgres resources) will not compile. Either run
+
+            mix igniter.install soot_segments
+
+        which fetches it, or add {:ash_postgres, "~> 2.6"} to mix.exs, run
+        `mix deps.get` and `mix ash_postgres.install`.
+        """)
+      end)
     end
 
     defp generate_consumer_resources(igniter) do
@@ -194,8 +208,22 @@ if Code.ensure_loaded?(Igniter) do
            Igniter.Project.Deps.has_dep?(igniter, :simple_sat) do
         igniter
       else
-        Igniter.Project.Deps.add_dep(igniter, {:simple_sat, "~> 0.1"})
+        igniter
+        |> Igniter.Project.Deps.add_dep({:simple_sat, "~> 0.1"})
+        |> fetch_dependencies()
       end
+    end
+
+    # A dependency that is only written to mix.exs leaves the project
+    # unable to run any mix task until someone runs `mix deps.get`.
+    # (Igniter's test mode has no project on disk to fetch into.)
+    defp fetch_dependencies(%{assigns: %{test_mode?: true}} = igniter), do: igniter
+
+    defp fetch_dependencies(igniter) do
+      Igniter.apply_and_fetch_dependencies(igniter,
+        yes: igniter.args.options[:yes] || false,
+        error_on_abort?: true
+      )
     end
 
     # The generated resources belong to `SootSegments.Domain`, which

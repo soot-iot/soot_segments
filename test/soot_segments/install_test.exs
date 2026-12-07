@@ -87,6 +87,19 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       info = Mix.Tasks.SootSegments.Install.info([], nil)
       assert info.composes == ["ash_postgres.install"]
     end
+
+    test "has igniter.install fetch ash_postgres first" do
+      info = Mix.Tasks.SootSegments.Install.info([], nil)
+      assert [{:ash_postgres, _}] = info.installs
+    end
+
+    test "warns when ash_postgres.install is not available" do
+      igniter =
+        Igniter.Test.test_project(files: %{})
+        |> Igniter.compose_task("soot_segments.install", [])
+
+      assert Enum.any?(igniter.warnings, &(&1 =~ ":ash_postgres is not a dependency"))
+    end
   end
 
   describe "domain registration" do
