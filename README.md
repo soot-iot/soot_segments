@@ -6,11 +6,13 @@ materialized view, a registry versions the definition, and helpers
 render the backfill and query SQL.
 
 Segments roll up [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry)
-streams, but the library only needs the stream's name: it has no
-compile-time or runtime dependency on `soot_telemetry`, `soot_core` or
-`ash_pki`, and none on a ClickHouse client. It stops at producing SQL.
-(`soot_telemetry` is a test dependency, for the ClickHouse tests;
-`ash_pki` a dev/test one, for the credo check the soot-iot repos share.)
+streams. The library does not depend on `soot_telemetry`, `soot_core`,
+`ash_pki` or a ClickHouse client: it needs the stream's name and stops
+at producing SQL. When the application does have `soot_telemetry`,
+segments are checked against the stream's declared fields (see
+"Checking against the source stream"). (`soot_telemetry` is a dev/test
+dependency here, for that check and the ClickHouse tests; `ash_pki` a
+dev/test one, for the credo check the soot-iot repos share.)
 Targets Elixir 1.20 / OTP 29 (`~> 1.18` in `mix.exs`).
 
 ## DSL
@@ -25,7 +27,7 @@ defmodule MyApp.Segments.VibrationP95 do
     granularity :hour
     retention months: 24
 
-    filter [tenant_id: "acme"]
+    filter [tenant_id: "5f0c8a3e-2f4b-4c57-9d0e-6a1b2c3d4e5f"]
 
     dimensions do
       dimension :tenant_id
@@ -64,6 +66,34 @@ identifier (`[A-Za-z_][A-Za-z0-9_]*`; names go into the SQL unquoted), a
 duplicated dimension or metric name, or a dimension or metric named
 `bucket`.
 
+### Checking against the source stream
+
+`source_stream` is the stream's name, or the `soot_telemetry` stream
+module when the application has that library:
+
+```elixir
+source_stream MyApp.Telemetry.Vibration
+```
+
+With the module, the segment is checked against the stream's declared
+fields when it compiles (a compile error lists every mismatch), and
+`SootSegments.Segment.Info.source_stream/1` still returns the stream's
+name. With only a name, the same check runs in
+`SootSegments.Registry.register/1` (and so in the mix tasks) against the
+stream of that name in `config :soot_telemetry, streams: [...]`, and a
+mismatch is `{:error, {:source_mismatch, stream, messages}}`. A name no
+configured stream declares is not checked.
+
+Checked: the stream has a timestamp `ts`; every dimension is a declared
+field; every metric column is a declared integer or float field; every
+`filter` key is a declared field and its value fits the field's type.
+`raw_where` is not checked. `soot_telemetry` is not a dependency of this
+library; without it nothing is checked.
+
+In `soot_telemetry` streams, `tenant_id` and `device_id` hold the
+`soot_core` tenant and device UUIDs, so that is what a filter on them
+compares with and what those dimensions return.
+
 `.formatter.exs` exports the DSL's `locals_without_parens`; add
 `import_deps: [:soot_segments]` (the installer does) to format segment
 modules without parentheses.
@@ -95,7 +125,7 @@ AS SELECT
     quantileTDigestState(0.95)(toNullable(toFloat64(axis_x))) AS axis_x_p95_state,
     avgState(toNullable(toFloat64(axis_x))) AS axis_x_avg_state,
     countState() AS samples_state
-FROM (SELECT * FROM telemetry_vibration WHERE tenant_id = 'acme')
+FROM (SELECT * FROM telemetry_vibration WHERE tenant_id = '5f0c8a3e-2f4b-4c57-9d0e-6a1b2c3d4e5f')
 GROUP BY bucket, tenant_id, device_id;
 ```
 
@@ -148,9 +178,25 @@ Nothing calls `register/1` for you except the two mix tasks below; call
 `SootSegments.Registry.register_all/1` at start-up if you use
 `SootSegments.Query` without a `target:`.
 
-`SegmentRow.status` (`:active` / `:paused` / `:retired`, set through the
-`pause`, `resume` and `retire` actions) is an operator note. The library
-records it and does not act on it.
+### Pausing and retiring
+
+`SegmentRow.status` is `:active`, `:paused` or `:retired`, changed with
+the `pause`, `resume` and `retire` actions (admin or registry actor).
+The actions write the row; `mix soot_segments.gen_migrations` renders
+the ClickHouse statements that match the stored status, and you apply
+them like any other migration.
+
+| Status | ClickHouse after the migration | `SootSegments.Query` | `Registry.register/1` |
+| --- | --- | --- | --- |
+| `:active` | table and view of the current version exist | returns SQL | registers |
+| `:paused` | current version's view dropped (`DROP VIEW IF EXISTS`), table kept | returns SQL; `Query.status/1` and `cinder/2` report `:paused` | registers, stays paused |
+| `:retired` | views of every version dropped, tables kept | raises unless `target:` is given | `{:error, :segment_retired}` |
+
+`resume` only applies to a paused segment and re-creates the view.
+Rows inserted into the source while the view was gone are not rolled
+up; `mix soot_segments.gen_backfill --from … --until …` around the pause
+fills the gap. `:retired` is final: to reuse the name, destroy the row
+and its versions.
 
 ### Resources and policies
 
@@ -165,16 +211,20 @@ config :soot_segments,
   segment_version: MyApp.SegmentVersion
 ```
 
-`mix igniter.install soot_segments` (or `mix soot_segments.install`)
-does that. It composes `ash_postgres.install`; generates the two
+`mix igniter.install soot_segments` does that (for the unreleased
+package: `mix igniter.install soot_segments@github:soot-iot/soot_segments`).
+`mix soot_segments.install` does the same in a project that already
+has `:ash_postgres`; without it there is no Repo to generate against
+and the installer says so. It fetches `:ash_postgres` and composes
+`ash_postgres.install`; generates the two
 AshPostgres-backed modules and registers them under
 `config :soot_segments`; generates `<App>.SootSegmentsResources`, a
 domain that only lists them (`mix ash.codegen` writes migrations for
 resources a configured domain lists, and `SootSegments.Domain`, which
 they belong to, cannot list your application's modules); adds both
 domains to `:ash_domains`; adds the formatter import; and adds
-`:simple_sat` unless the project already has a SAT solver, which Ash
-needs to evaluate policies. Follow it with `mix ash.codegen` and
+`:simple_sat` (and fetches it) unless the project already has a SAT
+solver, which Ash needs to evaluate policies. Follow it with `mix ash.codegen` and
 `mix ash.setup`.
 
 Segment and stream names are atoms in Elixir and text in Postgres. They
@@ -229,7 +279,11 @@ mix soot_segments.gen_backfill \
 ```
 
 Both register their segments first, through the configured resources,
-and render SQL for the current version's table. With the ETS defaults
+and render SQL for the current version's table. What `gen_migrations`
+renders follows the segment's status (see "Pausing and retiring"): a
+paused segment gets its table and a `DROP VIEW`, a retired one only
+`DROP VIEW`s and is not registered; `gen_backfill` refuses a retired
+segment. With the ETS defaults
 the registry starts empty on every `mix` run, so everything renders as
 `_v1`; version numbers advance across runs once the resources are in
 Postgres.
@@ -248,9 +302,10 @@ pass the view's creation time as `--until` to include them.
 * A ClickHouse client and a migration runner. The mix tasks write SQL
   files; applying them, and dropping the tables of old versions, is up
   to the operator.
-* Checking a segment against its stream: that the source table, its
-  `ts` column and the named columns exist is only found out when the
-  SQL runs.
+* Checking a segment against a source that is not a `soot_telemetry`
+  stream known to the application (and anything inside `raw_where`):
+  whether the table and its columns exist is then only found out when
+  the SQL runs.
 * Cross-segment joins, segments over anything but a telemetry table,
   ad-hoc segment creation at runtime.
 * Filters beyond equality pairs and the verbatim `raw_where`.
@@ -271,3 +326,18 @@ The tests tagged `:clickhouse`
 infrastructure. They create the source tables with `soot_telemetry`'s DDL
 generator in a throwaway database, apply the generated table, view,
 backfill and query SQL, insert rows and check the values that come back.
+
+`test/integration/generated_app.sh` (its own CI job) proves the
+installer in a real project: it creates a new Mix application, runs
+`mix igniter.install soot_segments`, generates and runs the Postgres
+migrations, registers a segment and a changed definition through the mix
+tasks (v1, v2), and checks from a separate BEAM that the rows, a
+concurrent first registration and pause / resume / retire behave as
+documented. It needs a Postgres it may create a database in:
+
+```sh
+docker run -d --rm --name soot-segments-pg -e POSTGRES_PASSWORD=postgres \
+  -p 127.0.0.1:5432:5432 postgres:16
+DATABASE_URL=ecto://postgres:postgres@127.0.0.1:5432/soot_segments_generated_app \
+  test/integration/generated_app.sh
+```

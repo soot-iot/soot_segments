@@ -6,6 +6,39 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+- `SegmentRow.status` now means something. `pause` (from `:active`),
+  `resume` (from `:paused`) and `retire` (from `:active` / `:paused`,
+  final) refuse any other transition. `mix soot_segments.gen_migrations`
+  renders the statements for the stored status: table and view for
+  `:active`, table plus `DROP VIEW IF EXISTS` for `:paused`, `DROP VIEW
+  IF EXISTS` for the view of every version for `:retired` (tables are
+  kept). `SootSegments.Query.sql/2` and `cinder/2` raise for a retired
+  segment unless `target:` is given; `cinder/2` has a `:status` key and
+  `Query.status/1` is new. `Registry.register/1` returns
+  `{:error, :segment_retired}` for a retired segment and
+  `mix soot_segments.gen_backfill` refuses it. Covered against a real
+  ClickHouse server.
+
+### Fixed
+- `mix igniter.install soot_segments` in a project without
+  `:ash_postgres` generated AshPostgres resources with no Repo and no
+  dependency: the installer now declares `installs:` so Igniter fetches
+  `ash_postgres` and runs its installer first; `mix
+  soot_segments.install` run directly without it warns instead of
+  staying silent. The `:simple_sat` dependency the installer adds is
+  fetched, so the next mix task does not stop at "run mix deps.get".
+
+### Added
+- Segments are checked against their `soot_telemetry` source stream
+  (`SootSegments.Segment.SourceCheck`): at compile time when
+  `source_stream` is the stream module, at registration when it is a
+  name that a stream in `config :soot_telemetry, streams:` declares.
+  `SootSegments.Segment.Info.source_stream_module/1`,
+  `SootSegments.ClickHouse.DDL.drop_mv/2`.
+- `test/integration/generated_app.sh` and a CI job: the installer run in
+  a new Mix project against Postgres.
+
 ### Fixed
 - The generated SQL had never been run against ClickHouse and did not
   work. It is now exercised by tests against a real server (tagged
