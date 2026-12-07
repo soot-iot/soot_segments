@@ -3,6 +3,7 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
   use Spark.Dsl.Transformer
 
   alias Ash.Resource.Builder
+  alias SootSegments.Resource.SegmentRow.Changes.Transition
   alias SootSegments.Resource.SegmentRow.Preparations
   alias Spark.Dsl.Transformer
 
@@ -111,9 +112,7 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
              accept: [],
              require_atomic?: false,
              changes: [
-               Builder.build_action_change(
-                 {Ash.Resource.Change.SetAttribute, attribute: :status, value: :paused}
-               )
+               Builder.build_action_change({Transition, from: [:active], to: :paused})
              ]
            ),
          {:ok, dsl_state} <-
@@ -121,9 +120,7 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
              accept: [],
              require_atomic?: false,
              changes: [
-               Builder.build_action_change(
-                 {Ash.Resource.Change.SetAttribute, attribute: :status, value: :active}
-               )
+               Builder.build_action_change({Transition, from: [:paused], to: :active})
              ]
            ),
          {:ok, dsl_state} <-
@@ -131,9 +128,7 @@ defmodule SootSegments.Resource.SegmentRow.Transformers.Inject do
              accept: [],
              require_atomic?: false,
              changes: [
-               Builder.build_action_change(
-                 {Ash.Resource.Change.SetAttribute, attribute: :status, value: :retired}
-               )
+               Builder.build_action_change({Transition, from: [:active, :paused], to: :retired})
              ]
            ) do
       Builder.add_new_action(dsl_state, :read, :get_by_name,

@@ -35,6 +35,67 @@ defmodule SootSegments.MixTasksTest do
       assert body =~ "CREATE TABLE IF NOT EXISTS segment_power_daily_v1"
     end
 
+    test "a paused segment renders its table and drops its view" do
+      out = Path.join(@tmp, "paused.sql")
+      {:ok, %{segment: segment}} = Registry.register(SootSegments.Test.Fixtures.VibrationP95)
+      {:ok, _} = SootSegments.SegmentRow.pause(segment, authorize?: false)
+
+      Mix.Tasks.SootSegments.GenMigrations.run([
+        "--out",
+        out,
+        "--database",
+        "iot",
+        "--segment",
+        "SootSegments.Test.Fixtures.VibrationP95"
+      ])
+
+      body = File.read!(out)
+      assert body =~ "CREATE TABLE IF NOT EXISTS iot.segment_vibration_p95_v1"
+      assert body =~ "DROP VIEW IF EXISTS iot.segment_vibration_p95_v1_mv;"
+      refute body =~ "CREATE MATERIALIZED VIEW"
+    end
+
+    test "a retired segment drops the views of all its versions and is not registered" do
+      out = Path.join(@tmp, "retired.sql")
+      {:ok, _} = Registry.register(SootSegments.Test.Fixtures.VibrationP95)
+      {:ok, %{segment: segment}} = Registry.register(SootSegments.Test.Fixtures.VibrationP95V2)
+      {:ok, _} = SootSegments.SegmentRow.retire(segment, authorize?: false)
+
+      Mix.Tasks.SootSegments.GenMigrations.run([
+        "--out",
+        out,
+        "--segment",
+        "SootSegments.Test.Fixtures.VibrationP95",
+        "--segment",
+        "SootSegments.Test.Fixtures.PowerDaily"
+      ])
+
+      body = File.read!(out)
+
+      assert body =~
+               "DROP VIEW IF EXISTS segment_vibration_p95_v1_mv;\n" <>
+                 "DROP VIEW IF EXISTS segment_vibration_p95_v2_mv;"
+
+      refute body =~ "TABLE IF NOT EXISTS segment_vibration_p95"
+      refute body =~ "DROP TABLE"
+      # the other segment in the same run is unaffected
+      assert body =~ "CREATE MATERIALIZED VIEW IF NOT EXISTS segment_power_daily_v1_mv"
+    end
+
+    test "gen_backfill refuses a retired segment" do
+      {:ok, %{segment: segment}} = Registry.register(SootSegments.Test.Fixtures.VibrationP95)
+      {:ok, _} = SootSegments.SegmentRow.retire(segment, authorize?: false)
+
+      assert_raise Mix.Error, ~r/VibrationP95 is retired/, fn ->
+        Mix.Tasks.SootSegments.GenBackfill.run([
+          "--out",
+          Path.join(@tmp, "x.sql"),
+          "--segment",
+          "SootSegments.Test.Fixtures.VibrationP95"
+        ])
+      end
+    end
+
     test "errors out without --segment" do
       out = Path.join(@tmp, "x.sql")
 

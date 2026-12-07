@@ -17,7 +17,23 @@ defmodule SootSegments.Query do
   lookup, e.g. to query an older version's table.
 
   `cinder/2` returns the same SQL together with a column list, as a
-  plain map (`:sql`, `:columns`) for whatever renders the result.
+  plain map (`:sql`, `:columns`, `:status`) for whatever renders the
+  result.
+
+  ## Paused and retired segments
+
+  The lookup also reads the segment's `status`
+  (`SootSegments.SegmentRow`):
+
+    * `:paused` — the SQL is returned as usual. The table is still
+      there; it just has no rows for the time the segment was paused.
+      `status/1` and the `:status` key of `cinder/2` say so, so a caller
+      can label the result.
+    * `:retired` — `sql/2` and `cinder/2` raise `ArgumentError`. The
+      views are gone and the segment is not meant to be read any more.
+      Passing `target:` skips the lookup and with it this check, which
+      is how the tables a retired segment left behind can still be read
+      on purpose.
   """
 
   alias SootSegments.ClickHouse.SQL
@@ -40,7 +56,7 @@ defmodule SootSegments.Query do
   `:from` is inclusive and `:until` exclusive, both compared with the
   bucket start in UTC at second precision. A `:dims` or `:metrics` entry
   the segment does not declare raises `ArgumentError`, as does an
-  unregistered segment without `:target`.
+  unregistered or retired segment without `:target`.
   """
   @spec sql(module(), keyword()) :: String.t()
   def sql(module, opts \\ []) do
@@ -82,15 +98,33 @@ defmodule SootSegments.Query do
           %{name: :bucket, type: :datetime},
           %{name: :device_id, type: :string},
           %{name: :axis_x_p95, type: :float}
-        ]
+        ],
+        status: :active
       }
+
+  `:status` is what `status/1` returns: `:active` or `:paused` for a
+  registered segment, `nil` for an unregistered one read through
+  `:target`.
   """
   @spec cinder(module(), keyword()) :: map()
   def cinder(module, opts \\ []) do
     %{
       sql: sql(module, opts),
-      columns: cinder_columns(module, opts)
+      columns: cinder_columns(module, opts),
+      status: status(module)
     }
+  end
+
+  @doc """
+  The registered segment's status: `:active`, `:paused` or `:retired`,
+  or `nil` when the segment is not registered.
+  """
+  @spec status(module()) :: :active | :paused | :retired | nil
+  def status(module) do
+    case lookup(module) do
+      %{status: status} -> status
+      nil -> nil
+    end
   end
 
   defp cinder_columns(module, opts) do
@@ -140,16 +174,30 @@ defmodule SootSegments.Query do
   defp default_target(module) do
     name = Info.name(module)
 
-    case SootSegments.segment_row().get_by_name(name,
-           actor: SootSegments.Actors.system(:registry_sync)
-         ) do
-      {:ok, %{target: target}} when is_binary(target) ->
+    case lookup(module) do
+      %{status: :retired} ->
+        raise ArgumentError,
+              "segment #{inspect(name)} (#{inspect(module)}) is retired: its views are " <>
+                "dropped and it is no longer queried. Pass `target:` explicitly to read " <>
+                "a table it left behind"
+
+      %{target: target} when is_binary(target) ->
         target
 
       _ ->
         raise ArgumentError,
               "segment #{inspect(name)} (#{inspect(module)}) is not registered; " <>
                 "call SootSegments.Registry.register/1 first or pass `target:` explicitly"
+    end
+  end
+
+  defp lookup(module) do
+    case SootSegments.segment_row().get_by_name(Info.name(module),
+           actor: SootSegments.Actors.system(:registry_sync),
+           not_found_error?: false
+         ) do
+      {:ok, row} -> row
+      {:error, _} -> nil
     end
   end
 end

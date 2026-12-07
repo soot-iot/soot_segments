@@ -127,6 +127,22 @@ defmodule SootSegments.ClickHouse.DDL do
     """
   end
 
+  @doc """
+  Render the statement that removes a target table's materialized view,
+  which stops rows from being rolled up into it. The target table and
+  what it holds are left alone. Safe to run when the view is already
+  gone.
+
+  This is what pausing and retiring a segment come down to in
+  ClickHouse; `create_mv/4` (or `create_view/2`) brings a paused
+  segment's view back.
+
+      iex> SootSegments.ClickHouse.DDL.drop_mv("segment_vibration_p95_v1")
+      "DROP VIEW IF EXISTS segment_vibration_p95_v1_mv;"
+  """
+  @spec drop_mv(String.t(), String.t() | nil) :: String.t()
+  def drop_mv(target, db \\ nil), do: "DROP VIEW IF EXISTS #{qualify(target <> "_mv", db)};"
+
   # ─── helpers ──────────────────────────────────────────────────────────
 
   defp default_target(module), do: Info.target(module) <> "_v1"

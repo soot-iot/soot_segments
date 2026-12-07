@@ -39,6 +39,10 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
   are in neither. Pass the view's creation time as `--until` to include
   them.
 
+  A `:paused` segment can be backfilled like any other (pass `--from`
+  and `--until` around the pause to fill the gap it left once the
+  segment is resumed). A `:retired` segment is refused.
+
   Changing a segment definition never backfills by itself; running this
   statement is an operator decision.
   """

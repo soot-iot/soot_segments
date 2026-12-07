@@ -73,6 +73,7 @@ defmodule SootSegments.ClickHouse.IntegrationTest do
       for module <- [
             Fixtures.VibrationP95,
             Fixtures.PowerDaily,
+            Fixtures.PowerHourlyFromModule,
             Fixtures.HeartbeatFiveMinute,
             Fixtures.HeartbeatByFirmware
           ] do
@@ -355,6 +356,122 @@ defmodule SootSegments.ClickHouse.IntegrationTest do
                )
 
       refute Map.has_key?(v1, "axis_x_p99")
+    end
+  end
+
+  describe "segment status" do
+    @tmp_status Path.join(System.tmp_dir!(), "soot_segments_clickhouse_status_test")
+
+    setup do
+      File.rm_rf!(@tmp_status)
+      on_exit(fn -> File.rm_rf!(@tmp_status) end)
+    end
+
+    defp migrate!(conn, modules) do
+      out = Path.join(@tmp_status, "migration.sql")
+
+      Mix.Tasks.SootSegments.GenMigrations.run(
+        ["--out", out] ++ Enum.flat_map(modules, &["--segment", inspect(&1)])
+      )
+
+      ClickHouse.run!(conn, File.read!(out))
+    end
+
+    defp segment_objects(conn, database) do
+      conn
+      |> ClickHouse.select!(
+        "SELECT name FROM system.tables WHERE database = '#{database}' " <>
+          "AND name LIKE 'segment_%' ORDER BY name"
+      )
+      |> Enum.map(& &1["name"])
+    end
+
+    defp samples(conn, opts \\ []) do
+      conn
+      |> ClickHouse.select!(Query.sql(Fixtures.VibrationP95, @day ++ opts))
+      |> Enum.map(& &1["samples"])
+    end
+
+    defp row!, do: SootSegments.SegmentRow.get_by_name!(:vibration_p95, authorize?: false)
+
+    test "pause stops the rollup, resume starts it again, backfill fills the gap",
+         %{conn: conn, database: database} do
+      migrate!(conn, [Fixtures.VibrationP95])
+      insert_vibration!(conn, [{"#{@date} 10:05:00.000000", "d1", "acme", 1.0}])
+      assert samples(conn) == [1]
+
+      {:ok, _} = SootSegments.SegmentRow.pause(row!(), authorize?: false)
+      migrate!(conn, [Fixtures.VibrationP95])
+      # applying it twice is fine
+      migrate!(conn, [Fixtures.VibrationP95])
+
+      assert segment_objects(conn, database) == ["segment_vibration_p95_v1"]
+
+      # inserted while paused: not rolled up, and the table still answers
+      insert_vibration!(conn, [{"#{@date} 10:10:00.000000", "d1", "acme", 2.0}])
+      assert samples(conn) == [1]
+      assert Query.status(Fixtures.VibrationP95) == :paused
+
+      {:ok, _} = SootSegments.SegmentRow.resume(row!(), authorize?: false)
+      migrate!(conn, [Fixtures.VibrationP95])
+
+      assert segment_objects(conn, database) ==
+               ["segment_vibration_p95_v1", "segment_vibration_p95_v1_mv"]
+
+      insert_vibration!(conn, [{"#{@date} 10:20:00.000000", "d1", "acme", 3.0}])
+      assert samples(conn) == [2]
+
+      # the row from the pause is in the source table only; a backfill
+      # bounded to the gap brings it in without touching the rest
+      ClickHouse.run!(
+        conn,
+        DDL.backfill_sql(Fixtures.VibrationP95, ClickHouse.at(0, ~T[10:10:00]),
+          until: ClickHouse.at(0, ~T[10:20:00])
+        )
+      )
+
+      assert samples(conn) == [3]
+    end
+
+    test "retire drops the views of every version and keeps the tables",
+         %{conn: conn, database: database} do
+      migrate!(conn, [Fixtures.VibrationP95])
+      migrate!(conn, [Fixtures.VibrationP95V2])
+      insert_vibration!(conn, [{"#{@date} 10:05:00.000000", "d1", "acme", 1.0}])
+
+      assert segment_objects(conn, database) == [
+               "segment_vibration_p95_v1",
+               "segment_vibration_p95_v1_mv",
+               "segment_vibration_p95_v2",
+               "segment_vibration_p95_v2_mv"
+             ]
+
+      {:ok, _} = SootSegments.SegmentRow.retire(row!(), authorize?: false)
+      migrate!(conn, [Fixtures.VibrationP95V2])
+      migrate!(conn, [Fixtures.VibrationP95V2])
+
+      assert segment_objects(conn, database) ==
+               ["segment_vibration_p95_v1", "segment_vibration_p95_v2"]
+
+      # nothing is rolled up any more
+      insert_vibration!(conn, [{"#{@date} 10:10:00.000000", "d1", "acme", 2.0}])
+
+      assert_raise ArgumentError, ~r/is retired/, fn -> Query.sql(Fixtures.VibrationP95V2) end
+
+      # what was collected is still there for whoever names the table
+      for target <- ["segment_vibration_p95_v1", "segment_vibration_p95_v2"] do
+        assert samples(conn, target: target) == [1]
+      end
+    end
+
+    test "a segment paused before its first migration gets a table and no view",
+         %{conn: conn, database: database} do
+      {:ok, %{segment: segment}} = Registry.register(Fixtures.VibrationP95)
+      {:ok, _} = SootSegments.SegmentRow.pause(segment, authorize?: false)
+      migrate!(conn, [Fixtures.VibrationP95])
+
+      assert segment_objects(conn, database) == ["segment_vibration_p95_v1"]
+      assert samples(conn) == []
     end
   end
 
