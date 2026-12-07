@@ -108,7 +108,7 @@ defmodule SootSegments.Test.Fixtures.Streams.Vibration do
     fields do
       field :ts, :timestamp_us, required: true
       field :ingest_ts, :timestamp_us, server_set: true
-      field :device_id, :string, dictionary: true, required: true
+      field :device_id, :string, dictionary: true, server_set: true, required: true
       field :tenant_id, :string, dictionary: true, server_set: true, required: true
       field :axis_x, :float32
       field :axis_y, :float32
@@ -132,7 +132,7 @@ defmodule SootSegments.Test.Fixtures.Streams.Power do
 
     fields do
       field :ts, :timestamp_ms, required: true
-      field :device_id, :string, dictionary: true, required: true
+      field :device_id, :string, dictionary: true, server_set: true, required: true
       field :tenant_id, :string, dictionary: true, server_set: true, required: true
       field :watts, :float64, required: true
       field :pulses, :uint32, required: true
@@ -158,7 +158,7 @@ defmodule SootSegments.Test.Fixtures.Streams.Heartbeat do
 
     fields do
       field :ts, :timestamp_s, required: true
-      field :device_id, :string, required: true
+      field :device_id, :string, server_set: true, required: true
       field :firmware, :string
       field :channel, :uint16, required: true
       field :uptime_s, :uint64
