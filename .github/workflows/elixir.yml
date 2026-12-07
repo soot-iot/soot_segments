@@ -21,7 +21,10 @@ jobs:
           - { elixir: "1.20.5", otp: "29.1.3" }
 
     # The tests tagged `:clickhouse` run the generated DDL, backfill and
-    # query SQL against this server (http://localhost:8123).
+    # query SQL against this server. Without the variable they are skipped.
+    env:
+      SOOT_SEGMENTS_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+
     services:
       clickhouse:
         image: clickhouse/clickhouse-server:25.4-alpine

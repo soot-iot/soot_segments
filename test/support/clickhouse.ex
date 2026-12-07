@@ -2,12 +2,15 @@ defmodule SootSegments.Test.ClickHouse do
   @moduledoc """
   Throwaway-database helper for the tests tagged `:clickhouse`.
 
-  ClickHouse is expected at `http://localhost:8123` (override with
-  `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL`):
+  The tests create and drop databases, so the server has to be named
+  explicitly in `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL`; without it
+  `test/test_helper.exs` excludes the tag. Start a throwaway one with:
 
-      docker run -d --rm --name soot-segments-ch -p 127.0.0.1:8123:8123 \\
+      docker run -d --rm --name soot-segments-ch -p 127.0.0.1:18123:8123 \\
         -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \\
         clickhouse/clickhouse-server:25.4-alpine
+
+      SOOT_SEGMENTS_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 
   `start!/0` creates a database with a random name and returns a
   connection whose default database it is, so the SQL under test runs
@@ -26,10 +29,24 @@ defmodule SootSegments.Test.ClickHouse do
     Date.utc_today() |> Date.add(offset - 1) |> DateTime.new!(time, "Etc/UTC")
   end
 
+  @doc "The configured server's URL. Raises when the variable is not set."
+  @spec url!() :: String.t()
+  def url! do
+    case System.get_env("SOOT_SEGMENTS_TEST_CLICKHOUSE_URL") do
+      url when url in [nil, ""] ->
+        raise "SOOT_SEGMENTS_TEST_CLICKHOUSE_URL is not set. The :clickhouse tests write to " <>
+                "the server they are given and have no default; point the variable at a " <>
+                "throwaway ClickHouse."
+
+      url ->
+        url
+    end
+  end
+
   @doc "Create a fresh database; returns `{connection, database_name}`."
   @spec start!() :: {pid(), String.t()}
   def start! do
-    uri = URI.parse(System.get_env("SOOT_SEGMENTS_TEST_CLICKHOUSE_URL", "http://localhost:8123"))
+    uri = URI.parse(url!())
     base = [scheme: uri.scheme, hostname: uri.host, port: uri.port, pool_size: 1]
     database = "soot_segments_test_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
 

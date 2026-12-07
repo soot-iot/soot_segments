@@ -7,6 +7,10 @@ the project adheres to semantic versioning.
 ## [Unreleased]
 
 ### Changed
+- The tests tagged `:clickhouse` run only when
+  `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL` is set. The default used to be
+  `http://localhost:8123`, so a plain `mix test` created databases in
+  whatever ClickHouse was listening there.
 - `SegmentRow.status` now means something. `pause` (from `:active`),
   `resume` (from `:paused`) and `retire` (from `:active` / `:paused`,
   final) refuse any other transition. `mix soot_segments.gen_migrations`

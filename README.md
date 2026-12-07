@@ -313,17 +313,19 @@ pass the view's creation time as `--until` to include them.
 ## Tests
 
 ```sh
-docker run -d --rm --name soot-segments-ch -p 127.0.0.1:8123:8123 \
+mix test          # everything that needs no infrastructure
+
+docker run -d --rm --name soot-segments-ch -p 127.0.0.1:18123:8123 \
   -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
   clickhouse/clickhouse-server:25.4-alpine
-mix test
+SOOT_SEGMENTS_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 ```
 
 The tests tagged `:clickhouse`
-(`test/soot_segments/clickhouse/integration_test.exs`) need that server
-(`SOOT_SEGMENTS_TEST_CLICKHOUSE_URL` overrides `http://localhost:8123`);
-`mix test --exclude clickhouse` runs everything else without
-infrastructure. They create the source tables with `soot_telemetry`'s DDL
+(`test/soot_segments/clickhouse/integration_test.exs`) create and drop
+databases, so they run only when `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL`
+names the server to use; there is no default URL, and without the
+variable `mix test` says that it skips them. CI sets it. They create the source tables with `soot_telemetry`'s DDL
 generator in a throwaway database, apply the generated table, view,
 backfill and query SQL, insert rows and check the values that come back.
 
