@@ -6,50 +6,100 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+- The generated SQL had never been run against ClickHouse and did not
+  work. It is now exercised by tests against a real server (tagged
+  `:clickhouse`, run in CI against a service container):
+  - `CREATE MATERIALIZED VIEW` was rejected for any metric over a column
+    that is not a non-nullable `Float64` (so for every optional and
+    every `Float32` / integer telemetry column), because the state
+    column type did not match. Metric columns are now cast with
+    `toNullable(toFloat64(col))` and state columns are declared over
+    `Nullable(Float64)`.
+  - `SootSegments.Query.sql/2` compared `bucket` with an ISO 8601 string
+    (`'…T…Z'`), which ClickHouse cannot convert. The window is rendered
+    as `toDateTime('…', 'UTC')`; the backfill floor as
+    `toDateTime64('…', 6, 'UTC')`.
+  - A `NULL` in a dimension column made ClickHouse reject the insert
+    into the *source* table. Dimensions are now stored as
+    `ifNull(toString(col), '')`.
+  - `filter` values containing a backslash produced a broken or
+    injectable string literal. Backslashes and quotes are
+    backslash-escaped.
+  - `bucket` is `DateTime('UTC')` and buckets are cut with
+    `toStartOf…(ts, 'UTC')` instead of depending on the server time
+    zone.
+- A backfill had no upper bound, so rows the materialized view had
+  already aggregated were counted twice. `DDL.backfill_sql/3` takes
+  `until:`, and `mix soot_segments.gen_backfill` always sets one
+  (`--until`, default: the version's `date_floor`).
+- `SootSegments.Registry.register/1` left `SegmentRow.source_stream` and
+  `granularity` at their first values when a definition changed them.
+- `SootSegments.Registry.register/1` did not recover when a `SegmentRow` create lost
+  a race, and treated every lookup error as "not found". A lost create
+  (version or segment) is now retried from its lookup. The default ETS
+  resources have no unique indexes, so this only holds on a data layer
+  that enforces the identities (Postgres).
+- `mix soot_segments.gen_backfill` crashed with a `MatchError` on a
+  malformed `--from` and a `KeyError` on a missing `--out` /
+  `--segment`; both mix tasks now raise a `Mix.Error` naming the option,
+  and refuse a module that is not a segment.
+
 ### Added
-- `mix soot_segments.install` now generates AshPostgres-backed
-  consumer `SegmentRow` and `SegmentVersion` resource modules under
-  `lib/<app>/segment_row.ex` and `lib/<app>/segment_version.ex` and
-  registers them in `config/config.exs` under
-  `:soot_segments, segment_row:` / `:soot_segments, segment_version:`.
-  The installer composes `ash_postgres.install` to wire the
-  consumer's Repo and the `:ash_postgres` dep. The library's own
-  concrete defaults stay on `Ash.DataLayer.Ets` for the soot_segments
-  test suite; consumer projects always boot against AshPostgres,
-  which is mandatory in the soot stack.
-- `SegmentVersion :promote` action: transitions a `:deprecated` row
-  back to `:current`. Used by the registry when an operator
-  re-registers an older fingerprint.
-- `HeartbeatFiveMinute` test fixture covering `:five_minute`
-  granularity end-to-end through the DDL renderer.
+- Compile-time validation of segment declarations
+  (`SootSegments.Segment.Transformers.ValidateDefinition`): at least one
+  metric; `column` required for every aggregation but `:count` (which
+  takes none); `q` required and strictly between 0 and 1 for
+  `:quantile`, rejected elsewhere; `retention` a single `days:` /
+  `months:` / `years:` pair; scalar non-nil `filter` values; plain
+  identifiers; no duplicate or colliding names. Before, these surfaced
+  as a `FunctionClauseError` at render time, as invalid SQL, or (an
+  unsupported `retention`) as a silently missing TTL.
+- `SootSegments.DefaultPolicies`, a `Spark.Dsl.Fragment` holding the
+  default policies. The library resources and the modules
+  `mix soot_segments.install` generates use it instead of each carrying
+  a copy of the `policies` block.
+- `--source-table` on both mix tasks and `--until` on `gen_backfill`.
+- `SootSegments.Query.sql/2` and `cinder/2` raise `ArgumentError` for a
+  `:dims` / `:metrics` entry the segment does not declare (it used to be
+  dropped silently).
+- `.formatter.exs` exports `locals_without_parens` for the segment DSL,
+  so the `import_deps: [:soot_segments]` the installer adds has an
+  effect.
+- `mix soot_segments.install` sets `config :ash,
+  default_string_length_count: :codepoints` in the host application when
+  it is unset (Ash 3.39 needs it to compile resources), and generates
+  AshPostgres-backed `SegmentRow` / `SegmentVersion` modules registered
+  under `config :soot_segments`.
+- `SegmentVersion :promote` action, used by the registry when a
+  deprecated definition is registered again.
 
 ### Changed
-- `SootSegments.Query.sql/2` now reads the current `materialized_target`
-  from the registered `SegmentRow` instead of always rendering `_v1`.
-  Raises `ArgumentError` if the segment hasn't been registered; pass
-  `target:` explicitly to query a specific historical version.
-- `mix soot_segments.gen_migrations` and `mix soot_segments.gen_backfill`
-  register their `--segment` modules first and emit DDL/backfill SQL
-  for the *current* version's target table, so a definition change
-  produces v2 DDL on the next run.
-- `Registry.register/1` for a re-encountered `:deprecated` fingerprint
-  now demotes the prior current version and promotes the matched row
-  back to `:current` (rollback path). Re-registering a `:retired`
-  fingerprint returns `{:error, :cannot_reuse_retired_version}`.
-- `Registry.register/1` recovers from concurrent-register identity
-  violations by re-looking-up the freshly-created row instead of
-  surfacing the raw `{:error, _}`.
-- `SQL.merge_expr/2` is now `merge_expr/1` (the second argument was
-  always `nil`).
-- `SQL.quote_value(nil)` raises `ArgumentError` with a hint about
-  `IS NULL` instead of silently rendering `'nil'`.
+- Targets Elixir 1.20 / OTP 29 (`elixir: "~> 1.18"`). Dependency lines
+  raised to ash `~> 3.39`, spark `~> 2.7`, igniter `~> 0.9`.
+- `ash_pki`, `soot_core` and `plug` are no longer dependencies; nothing
+  in the library used them. `soot_telemetry` is a test-only dependency:
+  the integration tests build their source tables with its DDL
+  generator. An application that uses both lists both.
+- The segment `filter` / `raw_where` is applied in a subquery over the
+  source table, so a predicate on a column that is also a dimension sees
+  the source value.
+- `DDL.create_mv/4` lost its unused fifth argument; the undocumented
+  `:default_target` option of `DDL.create_view/2` is gone (`:target`
+  does the job).
+- `SootSegments.Query.sql/2` reads the current target from the
+  registered `SegmentRow` and raises `ArgumentError` for an unregistered
+  segment unless `target:` is given.
+- The mix tasks register their segments and render SQL for the current
+  version's table.
+- `SQL.merge_expr/2` is now `merge_expr/1`; `SQL.quote_value(nil)`
+  raises.
 
 ### Removed
-- `Dimension :as` field — declared but never rendered, and
-  contributed to the fingerprint, forcing spurious version bumps.
-- `SegmentRow.module` attribute — set on first register and never
-  read.
-- Empty `SootSegments.Application` supervisor.
+- `mix soot_segments.install --example` / `-e`. The flag did nothing.
+  `mix soot.install` may still pass `--example` through; it is ignored.
+- `Dimension :as`, `SegmentRow.module` and the empty
+  `SootSegments.Application`: declared, never used.
 
 ## [0.1.0] - 2026-04-26
 

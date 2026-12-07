@@ -1,7 +1,9 @@
 # `soot_segments`
 
-Segment definitions, ClickHouse materialized-view compiler, versioning,
-and explicit-only backfill helpers.
+Segments are rollups over telemetry streams: a Spark DSL declares one, a
+compiler turns it into a ClickHouse `AggregatingMergeTree` table plus a
+materialized view, a registry versions the definition, and helpers
+render the backfill and query SQL.
 
 Segments roll up [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry)
 streams, but the library only needs the stream's name: it has no
@@ -37,58 +39,147 @@ defmodule MyApp.Segments.VibrationP95 do
 end
 ```
 
-`granularity` ∈ `:minute | :five_minute | :hour | :day`, mapped to
-`toStartOfMinute` / `toStartOfFiveMinute` / `toStartOfHour` /
-`toStartOfDay` respectively.
+`granularity` is `:minute`, `:five_minute`, `:hour` (default) or
+`:day`, mapped to `toStartOfMinute` / `toStartOfFiveMinute` /
+`toStartOfHour` / `toStartOfDay` over the source table's `ts` column,
+always cut in UTC.
 
-`filter` is a keyword list of equality predicates. For more complex
-predicates, use `raw_where: "..."` — the contents are inserted verbatim,
-so operators are responsible for trusting the input.
+`filter` is a keyword list of equality predicates. For anything else use
+`raw_where "..."`; its contents are inserted verbatim, so whoever writes
+the segment is responsible for it. Both are evaluated against the source
+table's columns.
 
-## Aggregations
+`retention` is a single `days:` / `months:` / `years:` pair and becomes a
+TTL on the target table. `target "name"` replaces the default
+`segment_<name>` prefix of the target table.
 
-| name        | uses on insert            | uses on read                    | result type |
-|-------------|---------------------------|---------------------------------|-------------|
-| `:count`    | `countState()`            | `countMerge(<m>_state)`         | integer     |
-| `:sum`      | `sumState(c)`             | `sumMerge(<m>_state)`           | float       |
-| `:avg`      | `avgState(c)`             | `avgMerge(<m>_state)`           | float       |
-| `:min`      | `minState(c)`             | `minMerge(<m>_state)`           | float       |
-| `:max`      | `maxState(c)`             | `maxMerge(<m>_state)`           | float       |
-| `:quantile` | `quantileTDigestState(q)(c)` | `quantileTDigestMerge(q)(<m>_state)` | float |
+A declaration that cannot be rendered to valid SQL is rejected at
+compile time: no metric at all, `:count` with a `column` or any other
+aggregation without one, `:quantile` without a `q` strictly between 0
+and 1 (or `q` on another aggregation), a `retention` of any other shape,
+a `nil` or non-scalar `filter` value, a name that is not a plain
+identifier (`[A-Za-z_][A-Za-z0-9_]*`; names go into the SQL unquoted), a
+duplicated dimension or metric name, or a dimension or metric named
+`bucket`.
 
-The MV writes `<Fn>State` rows into an `AggregatingMergeTree` target;
-queries `<Fn>Merge` to get the value. The state-column on the target is
-named `<metric>_state`; the merged value comes back as `<metric>`.
+`.formatter.exs` exports the DSL's `locals_without_parens`; add
+`import_deps: [:soot_segments]` (the installer does) to format segment
+modules without parentheses.
+
+## What gets generated
+
+For each segment version there is a target table and a materialized
+view that feeds it:
+
+```sql
+CREATE TABLE IF NOT EXISTS segment_vibration_p95_v1 (
+    bucket DateTime('UTC'),
+    tenant_id LowCardinality(String),
+    device_id LowCardinality(String),
+    axis_x_p95_state AggregateFunction(quantileTDigest(0.95), Nullable(Float64)),
+    axis_x_avg_state AggregateFunction(avg, Nullable(Float64)),
+    samples_state AggregateFunction(count)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (bucket, tenant_id, device_id)
+TTL bucket + INTERVAL 24 MONTH;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS segment_vibration_p95_v1_mv
+TO segment_vibration_p95_v1
+AS SELECT
+    toStartOfHour(ts, 'UTC') AS bucket,
+    ifNull(toString(tenant_id), '') AS tenant_id,
+    ifNull(toString(device_id), '') AS device_id,
+    quantileTDigestState(0.95)(toNullable(toFloat64(axis_x))) AS axis_x_p95_state,
+    avgState(toNullable(toFloat64(axis_x))) AS axis_x_avg_state,
+    countState() AS samples_state
+FROM (SELECT * FROM telemetry_vibration WHERE tenant_id = 'acme')
+GROUP BY bucket, tenant_id, device_id;
+```
+
+* The source table defaults to `telemetry_<source_stream>`, the name
+  `soot_telemetry` gives a stream's table, and must have a `ts` column.
+  Override it with `source_table:` / `--source-table`.
+* Dimensions are stored as strings; a `NULL` dimension becomes `''`.
+  (A `NULL` reaching the non-nullable sorting key would make ClickHouse
+  reject the insert into the *source* table.)
+* Metric columns are cast to `Nullable(Float64)` before aggregation, so
+  the same layout works for `Float32`, integer and optional columns.
+  `NULL` readings are skipped; a bucket with no non-`NULL` reading reads
+  back as `NULL`.
+
+| aggregation | on insert                    | on read                              | result  |
+|-------------|------------------------------|--------------------------------------|---------|
+| `:count`    | `countState()`               | `countMerge(<m>_state)`              | integer |
+| `:sum`      | `sumState(…)`                | `sumMerge(<m>_state)`                | float   |
+| `:avg`      | `avgState(…)`                | `avgMerge(<m>_state)`                | float   |
+| `:min`      | `minState(…)`                | `minMerge(<m>_state)`                | float   |
+| `:max`      | `maxState(…)`                | `maxMerge(<m>_state)`                | float   |
+| `:quantile` | `quantileTDigestState(q)(…)` | `quantileTDigestMerge(q)(<m>_state)` | float (approximate) |
+
+`SootSegments.ClickHouse.DDL.create_view/2` renders both statements
+(`create_table/3` and `create_mv/4` render one each). It is pure: the
+target defaults to `<prefix>_v1`; pass `target:` to render another
+version, as the mix tasks do.
 
 ## Versioning
 
-`SootSegments.Registry.register/1` upserts:
+`SootSegments.Registry.register/1` records a segment module in two Ash
+resources:
 
-- `SootSegments.SegmentRow` — one per registered segment, points at
-  `current_version_id`.
-- `SootSegments.SegmentVersion` — one per fingerprint. Each fingerprint
-  change creates a new version with `status: :current` and
-  `date_floor: now()`; the previous current version moves to
-  `:deprecated`. Old MV tables are NOT dropped automatically.
+- `SootSegments.SegmentRow` — one per segment name. Holds the source
+  stream, granularity, `current_version_id` and `target` (the current
+  version's table).
+- `SootSegments.SegmentVersion` — one per definition fingerprint, with a
+  running `version` number, `materialized_target`
+  (`<prefix>_v<version>`), and `date_floor` (when it was first
+  registered).
 
-`materialized_target` is `<segment>_v<version>` so old and new
-materialized views can coexist.
+Registering an unchanged module is a no-op. A changed definition gets a
+new `:current` version and the previous one becomes `:deprecated`;
+registering a definition whose version is `:deprecated` promotes it back
+instead (rollback); a `:retired` version is refused. The registry only
+writes these rows. It never touches ClickHouse: tables and views of old
+versions stay, and keep collecting, until an operator drops them.
 
-## Compiling to ClickHouse
+Nothing calls `register/1` for you except the two mix tasks below; call
+`SootSegments.Registry.register_all/1` at start-up if you use
+`SootSegments.Query` without a `target:`.
 
-`SootSegments.ClickHouse.DDL.create_view/2` returns a CREATE TABLE
-(`AggregatingMergeTree`) plus a `CREATE MATERIALIZED VIEW … TO …`. The
-MV reads from `telemetry_<source_stream>` (the default
-`soot_telemetry` table name; override with `:source_table`).
+`SegmentRow.status` (`:active` / `:paused` / `:retired`, set through the
+`pause`, `resume` and `retire` actions) is an operator note. The library
+records it and does not act on it.
 
-`backfill_sql/3` returns the explicit `INSERT INTO target SELECT …`
-statement to re-aggregate historical data. Backfill is **never**
-implicit on a definition change.
+### Resources and policies
+
+The two resources ship as ETS-backed defaults, which are empty after
+every restart. A deployment declares its own modules with the
+`SootSegments.Resource.SegmentRow` / `SootSegments.Resource.SegmentVersion`
+extensions and points the library at them:
+
+```elixir
+config :soot_segments,
+  segment_row: MyApp.SegmentRow,
+  segment_version: MyApp.SegmentVersion
+```
+
+`mix igniter.install soot_segments` (or `mix soot_segments.install`)
+does that: it composes `ash_postgres.install`, generates the two
+AshPostgres-backed modules, registers them and `SootSegments.Domain` in
+`config/config.exs`, and adds the formatter import. Follow it with
+`mix ash.codegen` and `mix ash.setup`.
+
+Policies come from the `SootSegments.DefaultPolicies` fragment, used by
+the defaults and the generated modules alike: every action is open to
+`SootSegments.Actors.system(:registry_sync)` (what the registry, the
+query helper and the mix tasks act as) and to any actor with
+`role: :admin`; everything else, including a call without an actor, is
+forbidden.
 
 ## Querying
 
-`SootSegments.Query.sql/2` composes a SELECT against the MV with merge
-semantics applied per metric:
+`SootSegments.Query.sql/2` composes the SELECT against the segment's
+current target table, merging each metric:
 
 ```elixir
 SootSegments.Query.sql(MyApp.Segments.VibrationP95,
@@ -99,10 +190,16 @@ SootSegments.Query.sql(MyApp.Segments.VibrationP95,
 )
 ```
 
-`SootSegments.Query.cinder/2` wraps it as `%{sql: ..., columns:
-[%{name:, type:}, ...]}` for direct consumption by an operator's Cinder
-helper. Column types: `:bucket → :datetime`, dimensions → `:string`,
-`:count → :integer`, everything else → `:float`.
+`:from` is inclusive, `:until` exclusive (default: the last 24 hours).
+`:dims` and `:metrics` pick subsets; dimensions left out are merged
+over. `:target` names the table to read and skips the registry lookup.
+Without it the segment must be registered, otherwise `ArgumentError`.
+The function returns SQL; running it is up to you.
+
+`SootSegments.Query.cinder/2` returns `%{sql: ..., columns: [%{name:,
+type:}, ...]}` with the columns in result order: `bucket` is
+`:datetime`, dimensions `:string`, `:count` metrics `:integer`,
+everything else `:float`.
 
 ## Mix tasks
 
@@ -110,40 +207,55 @@ helper. Column types: `:bucket → :datetime`, dimensions → `:string`,
 mix soot_segments.gen_migrations \
       --out priv/migrations/V0010__segments.sql \
       --segment MyApp.Segments.VibrationP95 \
-      [--database iot]
+      [--segment ...] [--database iot] [--source-table telemetry_vibration]
 
 mix soot_segments.gen_backfill \
       --out priv/migrations/V0011__backfill_vibration_p95.sql \
       --segment MyApp.Segments.VibrationP95 \
-      --from 2026-01-01T00:00:00Z
+      --from 2026-01-01T00:00:00Z \
+      [--until 2026-04-26T12:00:00Z] [--database iot] [--source-table ...]
 ```
 
-## Out of scope (v0.1)
+Both register their segments first, through the configured resources,
+and render SQL for the current version's table. With the ETS defaults
+the registry starts empty on every `mix` run, so everything renders as
+`_v1`; version numbers advance across runs once the resources are in
+Postgres.
 
-* ClickHouse client and migration runner. The mix tasks emit SQL
-  files; operators apply them with their tooling of choice.
-* Cross-segment joins.
-* Ad-hoc segment creation via UI.
-* Segment definitions over non-telemetry resources.
-* Compiling Ash filter expressions over `soot_core.Device` to ClickHouse
-  predicates. The `:filter` field accepts a keyword list and a
-  `:raw_where` escape hatch in v0.1; the Ash-filter compiler is a
-  follow-up.
+`gen_backfill` renders an `INSERT INTO <target> SELECT …` that
+re-aggregates rows already in the source table. A new version's view
+only sees rows inserted after the view was created, and nothing is ever
+backfilled implicitly. The statement always has an upper bound on `ts`,
+because rows the view has already aggregated would otherwise be counted
+twice: `--until` defaults to the version's `date_floor`. That is never
+later than the view's creation, so rows between the two are in neither;
+pass the view's creation time as `--until` to include them.
+
+## Out of scope
+
+* A ClickHouse client and a migration runner. The mix tasks write SQL
+  files; applying them, and dropping the tables of old versions, is up
+  to the operator.
+* Checking a segment against its stream: that the source table, its
+  `ts` column and the named columns exist is only found out when the
+  SQL runs.
+* Cross-segment joins, segments over anything but a telemetry table,
+  ad-hoc segment creation at runtime.
+* Filters beyond equality pairs and the verbatim `raw_where`.
 
 ## Tests
 
 ```sh
+docker run -d --rm --name soot-segments-ch -p 127.0.0.1:8123:8123 \
+  -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+  clickhouse/clickhouse-server:25.4-alpine
 mix test
 ```
 
-Covers: DSL parsing + parse-time rejections (missing name, unknown
-aggregation, unknown granularity), fingerprint determinism +
-key-order independence + sensitivity to metric/filter changes, the
-registry's idempotence + version bump + deprecated-reuse promotion +
-concurrent-register recovery, every `state_expr` / `merge_expr` /
-`state_type` for every aggregation, where-clause construction with
-quoting + raw escape hatch, full table + MV + backfill DDL across
-both fixture segments, registry-aware query SQL with
-`from/until/dims/metrics/target` overrides, the cinder shape with
-column typing, and both mix tasks end-to-end with file output
-assertions.
+The tests tagged `:clickhouse`
+(`test/soot_segments/clickhouse/integration_test.exs`) need that server
+(`SOOT_SEGMENTS_TEST_CLICKHOUSE_URL` overrides `http://localhost:8123`);
+`mix test --exclude clickhouse` runs everything else without
+infrastructure. They create the source tables with `soot_telemetry`'s DDL
+generator in a throwaway database, apply the generated table, view,
+backfill and query SQL, insert rows and check the values that come back.
