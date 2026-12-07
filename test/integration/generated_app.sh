@@ -78,6 +78,12 @@ for resource in segment_row segment_version; do
 done
 grep -q "segment_row: SegmentsHost.SegmentRow" config/config.exs ||
   fail "config does not point :segment_row at the generated resource"
+# Only the application's own domain is registered, as the other soot
+# installers do; the library's domain is not.
+grep -q "ash_domains: \[SegmentsHost.SootSegmentsResources\]" config/config.exs ||
+  fail "config does not register exactly the app-owned domain: $(grep ash_domains config/config.exs)"
+grep -q "SootSegments.Domain" config/config.exs &&
+  fail "config registers the library's SootSegments.Domain"
 grep -q "default_string_length_count: :codepoints" config/config.exs ||
   fail "installer did not set default_string_length_count"
 grep -q ":simple_sat" mix.exs || fail "installer did not add a SAT solver"
@@ -222,5 +228,18 @@ test "$(ls priv/repo/migrations/*_install_soot_segments.exs | wc -l)" = 1 ||
   fail "two migrations named install_soot_segments"
 mix ash.migrate
 mix ash.codegen --check
+
+# What an install by an earlier version left behind: the library's
+# domain next to the application's. A re-run takes it out again.
+step "re-installing removes a SootSegments.Domain left in :ash_domains by an earlier install"
+sed -i 's/ash_domains: \[SegmentsHost.SootSegmentsResources\]/ash_domains: [SootSegments.Domain, SegmentsHost.SootSegmentsResources]/' config/config.exs
+grep -q "SootSegments.Domain" config/config.exs || fail "could not plant the old config"
+mix soot_segments.install --yes >/dev/null
+grep -q "ash_domains: \[SegmentsHost.SootSegmentsResources\]" config/config.exs ||
+  fail "re-run did not leave exactly the app-owned domain: $(grep ash_domains config/config.exs)"
+grep -q "SootSegments.Domain" config/config.exs && fail "re-run kept SootSegments.Domain"
+mix ash.codegen --check
+mix run -e 'Ash.read!(SegmentsHost.SegmentRow, actor: SootSegments.Actors.admin())' ||
+  fail "resources unusable without SootSegments.Domain in :ash_domains"
 
 step "generated app OK"

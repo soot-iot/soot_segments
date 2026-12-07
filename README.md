@@ -220,8 +220,10 @@ AshPostgres-backed modules and registers them under
 `config :soot_segments`; generates `<App>.SootSegmentsResources`, a
 domain that only lists them (`mix ash.codegen` writes migrations for
 resources a configured domain lists, and `SootSegments.Domain`, which
-they belong to, cannot list your application's modules); adds both
-domains to `:ash_domains`; adds the formatter import; and adds
+they belong to, cannot list your application's modules); adds that
+domain, and only it, to `:ash_domains` (`SootSegments.Domain` is not
+registered, and a re-run removes the entry an earlier version of the
+installer wrote); adds the formatter import; and adds
 `:simple_sat` (and fetches it) unless the project already has a SAT
 solver, which Ash needs to evaluate policies. When it generated the
 resources it finishes with `mix ash.codegen install_soot_segments`,

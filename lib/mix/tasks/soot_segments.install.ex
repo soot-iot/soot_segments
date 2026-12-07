@@ -2,7 +2,7 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
   @moduledoc false
 
   def short_doc do
-    "Installs soot_segments: registers the Segments domain and generates AshPostgres-backed SegmentRow + SegmentVersion"
+    "Installs soot_segments: generates AshPostgres-backed SegmentRow + SegmentVersion and the domain that lists them"
   end
 
   def example do
@@ -33,8 +33,11 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
         resources a configured domain lists, and `SootSegments.Domain`
         (which the resources belong to) cannot list modules of your
         application;
-      * adds `SootSegments.Domain` and that listing domain to
-        `:ash_domains`;
+      * adds that listing domain, and only it, to `:ash_domains`. The
+        library's `SootSegments.Domain` does not belong there (its own
+        resources are the ETS-backed defaults the application no
+        longer uses); an entry left by an earlier version of this
+        installer is removed;
       * adds `:soot_segments` to the formatter's `import_deps`, so
         `segment do … end` blocks format without parentheses;
       * sets `config :ash, default_string_length_count: :codepoints`
@@ -121,7 +124,6 @@ if Code.ensure_loaded?(Igniter) do
 
       igniter
       |> Igniter.Project.Formatter.import_dep(:soot_segments)
-      |> register_domain()
       |> configure_ash()
       |> compose_ash_postgres()
       |> name_codegen(generated?)
@@ -130,21 +132,6 @@ if Code.ensure_loaded?(Igniter) do
       |> register_consumer_resources()
       |> list_consumer_resources()
       |> note_next_steps()
-    end
-
-    defp register_domain(igniter) do
-      app = Igniter.Project.Application.app_name(igniter)
-
-      Igniter.Project.Config.configure(
-        igniter,
-        "config.exs",
-        app,
-        [:ash_domains],
-        [SootSegments.Domain],
-        updater: fn list ->
-          Igniter.Code.List.prepend_new_to_list(list, SootSegments.Domain)
-        end
-      )
     end
 
     # Ash >= 3.39 refuses to compile resources unless the host picks how
@@ -325,7 +312,12 @@ if Code.ensure_loaded?(Igniter) do
     # accepts them (`allow_unregistered? true`) but cannot list modules
     # of the host application, and `mix ash.codegen` only writes
     # migrations for resources that some configured domain lists. This
-    # host-owned domain exists to list them.
+    # host-owned domain exists to list them, and it is the only one
+    # this installer puts into `:ash_domains` (as ash_pki, soot_core,
+    # soot_telemetry and soot_contracts do with theirs).
+    # `SootSegments.Domain` stays out: it lists the library's ETS-backed
+    # default resources, which the application has just replaced. An
+    # entry written by an earlier version of this installer is removed.
     defp list_consumer_resources(igniter) do
       domain = Igniter.Project.Module.module_name(igniter, "SootSegmentsResources")
       resources = Enum.map(@resources, &consumer_module(igniter, &1.name))
@@ -348,7 +340,14 @@ if Code.ensure_loaded?(Igniter) do
         otp_app(igniter),
         [:ash_domains],
         [domain],
-        updater: fn list -> Igniter.Code.List.append_new_to_list(list, domain) end
+        updater: fn list ->
+          with {:ok, list} <- Igniter.Code.List.append_new_to_list(list, domain) do
+            Igniter.Code.List.remove_from_list(
+              list,
+              &Igniter.Code.Common.nodes_equal?(&1, SootSegments.Domain)
+            )
+          end
+        end
       )
     end
 
@@ -458,8 +457,9 @@ if Code.ensure_loaded?(Igniter) do
       listed in the new `<App>.SootSegmentsResources` domain so
       `mix ash.codegen` sees them. You own these files.
 
-      `SootSegments.Domain` and `<App>.SootSegmentsResources` are in
-      `:ash_domains`. The Repo module and the `:ash_postgres` dep were
+      `<App>.SootSegmentsResources` is in `:ash_domains`
+      (`SootSegments.Domain` is not, and was removed if an earlier
+      install had put it there). The Repo module and the `:ash_postgres` dep were
       wired by the composed `ash_postgres.install`. `:simple_sat` was
       added unless a SAT solver was already a dependency (Ash needs one
       to evaluate policies).

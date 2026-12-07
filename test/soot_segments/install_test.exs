@@ -151,14 +151,68 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
   end
 
   describe "domain registration" do
-    test "registers SootSegments.Domain in operator's :ash_domains" do
-      result =
-        setup_project()
-        |> Igniter.compose_task("soot_segments.install", [])
+    defp config_after(igniter) do
+      igniter
+      |> Igniter.compose_task("soot_segments.install", [])
+      |> apply_igniter!()
+      |> then(&Rewrite.Source.get(&1.rewrite.sources["config/config.exs"], :content))
+    end
 
-      diff = diff(result, only: "config/config.exs")
-      assert diff =~ "SootSegments.Domain"
-      assert diff =~ "ash_domains:"
+    test "registers only the app-owned domain, not SootSegments.Domain" do
+      config = config_after(setup_project())
+
+      assert config =~ "ash_domains: [Test.SootSegmentsResources]"
+      refute config =~ "SootSegments.Domain"
+    end
+
+    test "keeps the application's other domains" do
+      config =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+
+            config :test, ash_domains: [Test.Accounts]
+            """
+          }
+        )
+        |> config_after()
+
+      assert config =~ "ash_domains: [Test.Accounts, Test.SootSegmentsResources]"
+    end
+
+    test "a re-run removes the SootSegments.Domain an earlier install registered" do
+      config =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+
+            config :test,
+              ash_domains: [SootSegments.Domain, Test.Accounts, Test.SootSegmentsResources]
+            """
+          }
+        )
+        |> config_after()
+
+      assert config =~ "ash_domains: [Test.Accounts, Test.SootSegmentsResources]"
+      refute config =~ "SootSegments.Domain"
+    end
+
+    test "also when SootSegments.Domain was the only entry" do
+      config =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+
+            config :test, ash_domains: [SootSegments.Domain]
+            """
+          }
+        )
+        |> config_after()
+
+      assert config =~ "ash_domains: [Test.SootSegmentsResources]"
     end
   end
 
@@ -179,13 +233,13 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       assert content =~ "resource(Test.SegmentVersion)"
     end
 
-    test "adds it to :ash_domains next to SootSegments.Domain" do
+    test "adds it to :ash_domains" do
       diff =
         setup_project()
         |> Igniter.compose_task("soot_segments.install", [])
         |> diff(only: "config/config.exs")
 
-      assert diff =~ "ash_domains: [SootSegments.Domain, Test.SootSegmentsResources]"
+      assert diff =~ "ash_domains: [Test.SootSegmentsResources]"
     end
 
     test "adds a missing resource to a listing domain that already exists" do
@@ -268,7 +322,7 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       |> assert_unchanged(".formatter.exs")
     end
 
-    test "running twice does not re-add SootSegments.Domain to :ash_domains" do
+    test "running twice leaves :ash_domains as it is" do
       setup_project()
       |> Igniter.compose_task("soot_segments.install", [])
       |> apply_igniter!()

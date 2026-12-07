@@ -7,6 +7,11 @@ the project adheres to semantic versioning.
 ## [Unreleased]
 
 ### Changed
+- `mix soot_segments.install` registers only the generated
+  `<App>.SootSegmentsResources` domain in `:ash_domains`, like the
+  other soot installers. It used to add the library's
+  `SootSegments.Domain` as well; a re-run removes that entry from an
+  existing install.
 - The tests tagged `:clickhouse` run only when
   `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL` is set. The default used to be
   `http://localhost:8123`, so a plain `mix test` created databases in
