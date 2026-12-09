@@ -445,7 +445,7 @@ mix test          # everything that needs no infrastructure
 
 docker run -d --rm --name soot-segments-ch -p 127.0.0.1:18123:8123 \
   -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
-  clickhouse/clickhouse-server:25.4-alpine
+  clickhouse/clickhouse-server:26.11-alpine
 SOOT_SEGMENTS_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 ```
 
@@ -471,7 +471,7 @@ documented. It needs a Postgres it may create a database in:
 
 ```sh
 docker run -d --rm --name soot-segments-pg -e POSTGRES_PASSWORD=postgres \
-  -p 127.0.0.1:5432:5432 postgres:16
+  -p 127.0.0.1:5432:5432 postgres:19
 DATABASE_URL=ecto://postgres:postgres@127.0.0.1:5432/soot_segments_generated_app \
   test/integration/generated_app.sh
 ```
