@@ -8,7 +8,7 @@ defmodule SootSegments.Test.ClickHouse do
 
       docker run -d --rm --name soot-segments-ch -p 127.0.0.1:18123:8123 \\
         -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \\
-        clickhouse/clickhouse-server:25.4-alpine
+        clickhouse/clickhouse-server:26.11-alpine
 
       SOOT_SEGMENTS_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 

@@ -75,7 +75,7 @@ defmodule SootSegments.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.39"},
+      {:ash, "~> 3.40"},
       {:spark, "~> 2.7"},
       {:igniter, "~> 0.9", optional: true},
       {:jason, "~> 1.4"},
