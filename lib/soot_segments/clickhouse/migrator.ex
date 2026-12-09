@@ -147,7 +147,7 @@ defmodule SootSegments.ClickHouse.Migrator do
       the view, in milliseconds. Default 30 000.
   """
 
-  alias SootSegments.ClickHouse.DDL
+  alias SootSegments.ClickHouse.{DDL, SQL}
   alias SootSegments.Registry
   alias SootSegments.Segment.Info
 
@@ -744,10 +744,11 @@ defmodule SootSegments.ClickHouse.Migrator do
       "soot_segments #{Info.name(ctx.module)}: backfill #{backfill.status}, " <>
         "source blocks <= #{backfill.boundary} (#{backfill.rows} rows)"
 
+    # MODIFY COMMENT takes a literal, not a query parameter.
     query(
       ctx.conn,
-      "ALTER TABLE #{qualify(ctx.target, ctx.database)} MODIFY COMMENT {comment:String}",
-      %{"comment" => text}
+      "ALTER TABLE #{qualify(ctx.target, ctx.database)} MODIFY COMMENT #{SQL.quote_value(text)}",
+      %{}
     )
 
     :ok

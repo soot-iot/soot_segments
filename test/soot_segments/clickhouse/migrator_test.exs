@@ -114,6 +114,17 @@ defmodule SootSegments.ClickHouse.MigratorTest do
       assert segment(conn) == source(conn)
       assert %{"samples" => 3, "total" => 105.0} = segment(conn)
 
+      # Where the first rows came from is noted on the table.
+      assert [%{"comment" => comment}] =
+               ClickHouse.select!(
+                 conn,
+                 "SELECT comment FROM system.tables WHERE database = '#{database}' " <>
+                   "AND name = 'segment_vibration_p95_v1'"
+               )
+
+      assert comment =~ "soot_segments vibration_p95: backfill exact"
+      assert comment =~ "(4 rows)"
+
       # After the view: a new sample, and a late upload of samples that
       # are older than everything the backfill read.
       insert!(conn, [{"#{@date} 11:00:00", "d1", "acme", 7.0}])
