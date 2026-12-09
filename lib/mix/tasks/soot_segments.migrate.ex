@@ -130,19 +130,32 @@ defmodule Mix.Tasks.SootSegments.Migrate do
   end
 
   defp summary(result, dry_run?) do
-    case {result.action, result.status} do
-      {:create, :paused} -> did("created the table; no view, the segment is paused", dry_run?)
-      {:create, _} -> did("created table and view over #{result.source}", dry_run?)
-      {:create_view, _} -> did("created the view over #{result.source} again", dry_run?)
-      {:drop_view, :paused} -> did("dropped the view; the segment is paused", dry_run?)
-      {:drop_view, :retired} -> did("dropped the views; the segment is retired", dry_run?)
-      {:drop_view, _} -> did("dropped the views of older versions", dry_run?)
-      {:alter, _} -> did("gave the table a deduplication log", dry_run?)
-    end
-  end
+    {done, would, rest} =
+      case {result.action, result.status} do
+        {:create, :paused} ->
+          {"created", "would create", "the table; no view, the segment is paused"}
 
-  defp did(text, false), do: text
-  defp did(text, true), do: "would have " <> text
+        {:create, _} ->
+          {"created", "would create", "table and view over #{result.source}"}
+
+        {:create_view, _} ->
+          {"created", "would create", "the view over #{result.source} again"}
+
+        {:drop_view, :paused} ->
+          {"dropped", "would drop", "the view; the segment is paused"}
+
+        {:drop_view, :retired} ->
+          {"dropped", "would drop", "the views; the segment is retired"}
+
+        {:drop_view, _} ->
+          {"dropped", "would drop", "the views of older versions"}
+
+        {:alter, _} ->
+          {"gave", "would give", "the table a deduplication log"}
+      end
+
+    if(dry_run?, do: would, else: done) <> " " <> rest
+  end
 
   defp notes(result) do
     Enum.filter(

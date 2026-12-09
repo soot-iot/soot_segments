@@ -503,7 +503,7 @@ defmodule SootSegments.ClickHouse.MigratorTest do
 
       Mix.Tasks.SootSegments.Migrate.run(["--dry-run"])
       dry = output()
-      assert dry =~ "would have created table and view over telemetry_vibration"
+      assert dry =~ "would create table and view over telemetry_vibration"
       assert dry =~ "CREATE MATERIALIZED VIEW IF NOT EXISTS segment_vibration_p95_v1_mv"
 
       Mix.Tasks.SootSegments.Migrate.run([])
