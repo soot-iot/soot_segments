@@ -115,8 +115,11 @@ defmodule SootSegments.ClickHouse.Migrator do
     * the migrator has to see the writer's queries in
       `system.processes`: connect as the same user, or one with
       `SHOW PROCESSLIST`. It also only sees one server.
-    * asynchronous inserts (`async_insert`) and `Buffer` tables are
-      inserted when they are flushed, which is what counts here.
+    * asynchronous inserts (`async_insert`) and `Buffer` tables reach
+      the table when the server flushes them, not when the client's
+      query runs. A flush that is under way while the view is created
+      need not show in `system.processes`, so it is not waited for.
+      `soot_telemetry` inserts synchronously.
 
   A view that is created again for an existing table (a resumed
   segment) is not backfilled: the rows inserted while it was gone are

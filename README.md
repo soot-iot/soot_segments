@@ -375,7 +375,9 @@ Not covered by an exact backfill, and not detectable:
   with `deduplicate_blocks_in_dependent_materialized_views = 1`).
 * Inserts the task cannot see: it reads `system.processes` on the one
   server it is connected to, as its own user (use the writer's user,
-  or one with `SHOW PROCESSLIST`).
+  or one with `SHOW PROCESSLIST`), and a flush of asynchronous inserts
+  (`async_insert`) or of a `Buffer` table need not show there.
+  `soot_telemetry` inserts synchronously.
 
 `--no-backfill` creates the view only. A view that is created again
 for an existing table (a resumed segment) is never backfilled
