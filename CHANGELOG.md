@@ -6,6 +6,49 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+- `mix soot_segments.migrate` (`SootSegments.ClickHouse.Migrator`):
+  registers the application's segments and applies them to ClickHouse
+  over the configured connection. No arguments needed; it creates what
+  is missing, follows `:active` / `:paused` / `:retired`, reports
+  `up to date` when run again, prints the SQL with `--dry-run`, and
+  says what to do when the source table is missing or ClickHouse does
+  not answer.
+- A view created by `migrate` is backfilled with the rows that were in
+  the source before it, bounded by the source table's parts (the
+  highest block number before the view) instead of by `ts`, so the
+  segment's totals equal the source's. The task reports whether that
+  was exact; `--no-backfill` skips it. Tested against ClickHouse with
+  rows from before and after the view, late uploads of old samples and
+  concurrent inserts.
+- `config :soot_segments, segments: [...]` (`SootSegments.segments/0`)
+  lists the application's segment modules; the tasks use it when no
+  `--segment` is given and point out segment modules missing from it.
+  `mix soot_segments.install` writes the empty list.
+- `mix soot_segments.backfill` applies a `ts`-window backfill (for the
+  gap a pause leaves).
+- `SootSegments.Registry.preview/1`: what registering a module would
+  result in, without writing.
+- `{:ch, "~> 0.9"}` as an optional dependency, used by the tasks that
+  apply SQL. `config :soot_segments, clickhouse: [...]` configures the
+  connection; without it `soot_telemetry`'s is used.
+
+### Changed
+- Target tables are created with
+  `SETTINGS non_replicated_deduplication_window = 10000`, so that a
+  batch `soot_telemetry` inserts twice is rolled up once (it inserts
+  with `deduplicate_blocks_in_dependent_materialized_views = 1`; on a
+  plain `MergeTree` source ClickHouse otherwise pushes the dropped
+  duplicate through the view). `mix soot_segments.migrate` adds the
+  setting to existing target tables.
+- `mix soot_segments.gen_migrations` and `gen_backfill` no longer
+  require `--out` (default `priv/clickhouse/segments.sql` /
+  `priv/clickhouse/backfill_<segment>.sql`) or `--segment` (default:
+  the configured segments / the one configured segment), and their
+  documentation points at `mix soot_segments.migrate`.
+  `gen_backfill`'s documentation no longer claims that its default
+  `--until` cannot double count: with batched uploads it can.
+
 ### Changed
 - `mix soot_segments.install` registers only the generated
   `<App>.SootSegmentsResources` domain in `:ash_domains`, like the

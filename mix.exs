@@ -79,6 +79,9 @@ defmodule SootSegments.MixProject do
       {:spark, "~> 2.7"},
       {:igniter, "~> 0.9", optional: true},
       {:jason, "~> 1.4"},
+      # The ClickHouse client `SootSegments.ClickHouse.Migrator` and the
+      # tasks that apply SQL use. Optional: rendering SQL needs none.
+      {:ch, "~> 0.9", optional: true},
 
       # Dev / test
       # Only for `AshPki.Credo.NoAuthorizeFalse`, the credo check the
@@ -94,10 +97,8 @@ defmodule SootSegments.MixProject do
       # soot_telemetry. Here it is what that check is tested against and
       # analysed with (dialyzer runs in :dev), and the ClickHouse
       # integration tests build their source tables with its DDL
-      # generator.
+      # generator and insert through its writer.
       {:soot_telemetry, github: "soot-iot/soot_telemetry", branch: "main", only: [:dev, :test]},
-      # The ClickHouse client of the integration tests.
-      {:ch, "~> 0.9", only: [:dev, :test]},
       {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
       {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]

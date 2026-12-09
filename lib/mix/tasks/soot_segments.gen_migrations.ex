@@ -2,14 +2,22 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
   @shortdoc "Render CREATE TABLE + CREATE MATERIALIZED VIEW for segments"
 
   @moduledoc """
-  Render the ClickHouse migration bundle for one or more segment
-  modules.
+  Render the ClickHouse statements for the segments into a `.sql` file,
+  for review or for a deployment that applies SQL files with its own
+  tooling.
+
+      mix soot_segments.gen_migrations
 
       mix soot_segments.gen_migrations \\
             --out priv/migrations/V0010__segments.sql \\
             --segment MyApp.Segments.VibrationP95 \\
             --segment MyApp.Segments.PowerDaily \\
             [--database iot] [--source-table telemetry_vibration]
+
+  `mix soot_segments.migrate` is the task that applies the same
+  statements to ClickHouse, and the only one that backfills a new
+  segment up to the moment its view was created. Use this task when
+  the file is what you want.
 
   Each segment is registered first (`SootSegments.Registry.register/1`,
   through the configured `SegmentRow` / `SegmentVersion` resources), and
@@ -30,7 +38,7 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
       followed by `DROP VIEW IF EXISTS` for its view: the table stays
       queryable and nothing new is rolled up into it. Rows inserted into
       the source while the view is gone are not rolled up later either;
-      after resuming, `mix soot_segments.gen_backfill --from … --until …`
+      after resuming, `mix soot_segments.backfill --from … --until …`
       fills the gap.
     * `:retired` — `DROP VIEW IF EXISTS` for the view of every version
       of the segment. The segment is not registered again and no table
@@ -42,10 +50,12 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
 
   ## Options
 
-    * `--out` (required) — file to write. A plain `.sql` file with one
-      `CREATE TABLE` and one `CREATE MATERIALIZED VIEW` per segment, ready
-      for `clickhouse-client --multiquery`.
-    * `--segment` (required, repeatable) — a segment module.
+    * `--out` — file to write. Default `priv/clickhouse/segments.sql`.
+      A plain `.sql` file with one `CREATE TABLE` and one
+      `CREATE MATERIALIZED VIEW` per segment, ready for
+      `clickhouse-client --multiquery`.
+    * `--segment` (repeatable) — a segment module. Default: the modules
+      listed under `config :soot_segments, segments: [...]`.
     * `--database` — database to qualify the table and view names with.
     * `--source-table` — source table, when it is not
       `telemetry_<source_stream>`. Only valid with a single `--segment`.
@@ -62,16 +72,9 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
     Mix.Task.run("app.start")
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
-    out = required!(opts, :out)
-    segments = opts |> Keyword.get_values(:segment) |> Enum.map(&load_module!/1)
-
-    if segments == [] do
-      Mix.raise("at least one --segment <module> is required")
-    end
-
-    if opts[:source_table] && length(segments) > 1 do
-      Mix.raise("--source-table applies to one segment; pass a single --segment with it")
-    end
+    out = Keyword.get(opts, :out, "priv/clickhouse/segments.sql")
+    segments = segments!(opts)
+    source_tables(segments, opts)
 
     ddl_opts = Keyword.take(opts, [:database, :source_table])
 
@@ -127,13 +130,106 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
     end
   end
 
+  # ─── shared by the soot_segments tasks ─────────────────────────────────
+
   @doc false
-  @spec required!(keyword(), atom()) :: String.t()
-  def required!(opts, key) do
-    case Keyword.get(opts, key) do
-      nil -> Mix.raise("--#{key} is required")
-      value -> value
+  # The modules named with --segment, or the configured ones.
+  @spec segments!(keyword()) :: [module()]
+  def segments!(opts) do
+    case Keyword.get_values(opts, :segment) do
+      [] ->
+        warn_unlisted()
+
+        case SootSegments.segments() do
+          [] ->
+            Mix.raise(
+              "no segments: list the application's segment modules under " <>
+                "`config :soot_segments, segments: [...]` or pass --segment <module>"
+            )
+
+          modules ->
+            Enum.map(modules, &load_module!(inspect(&1)))
+        end
+
+      names ->
+        Enum.map(names, &load_module!/1)
     end
+  end
+
+  @doc false
+  # The single segment a task works on: --segment, or the only one configured.
+  @spec one_segment!(keyword()) :: module()
+  def one_segment!(opts) do
+    case {Keyword.get(opts, :segment), SootSegments.segments()} do
+      {name, _} when is_binary(name) ->
+        load_module!(name)
+
+      {nil, [module]} ->
+        load_module!(inspect(module))
+
+      {nil, modules} ->
+        Mix.raise(
+          "--segment <module> is required" <>
+            if(modules == [],
+              do: "",
+              else: " (configured: #{Enum.map_join(modules, ", ", &inspect/1)})"
+            )
+        )
+    end
+  end
+
+  @doc false
+  # `%{segment_name => table}` from --source-table, which names the
+  # source of one segment.
+  @spec source_tables([module()], keyword()) :: %{optional(atom()) => String.t()}
+  def source_tables(segments, opts) do
+    case {Keyword.get(opts, :source_table), segments} do
+      {nil, _} ->
+        %{}
+
+      {table, [module]} ->
+        %{SootSegments.Segment.Info.name(module) => table}
+
+      {_table, _} ->
+        Mix.raise("--source-table applies to one segment; pass a single --segment with it")
+    end
+  end
+
+  @doc false
+  @spec datetime!(keyword(), atom()) :: DateTime.t() | nil
+  def datetime!(opts, key) do
+    with value when is_binary(value) <- Keyword.get(opts, key),
+         {:ok, datetime, _offset} <- DateTime.from_iso8601(value) do
+      datetime
+    else
+      nil ->
+        nil
+
+      {:error, reason} ->
+        Mix.raise(
+          "--#{key} must be an ISO 8601 timestamp with an offset, " <>
+            "e.g. 2026-01-01T00:00:00Z (#{inspect(reason)})"
+        )
+    end
+  end
+
+  # A segment module that is compiled into the project but not listed
+  # is skipped silently otherwise.
+  defp warn_unlisted do
+    listed = SootSegments.segments()
+    app = Mix.Project.config()[:app]
+
+    for module <- Application.spec(app, :modules) || [],
+        module not in listed,
+        Code.ensure_loaded?(module),
+        segment?(module) do
+      Mix.shell().info(
+        "note: #{inspect(module)} declares a segment but is not listed under " <>
+          "`config :soot_segments, segments: [...]`; it is skipped"
+      )
+    end
+
+    :ok
   end
 
   @doc false
@@ -153,9 +249,13 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
     end
   end
 
+  # A Spark fragment exports `spark_dsl_config/0` too, and has no
+  # extensions to ask for.
   defp segment?(module) do
     function_exported?(module, :spark_dsl_config, 0) and
       SootSegments.Segment in Spark.extensions(module)
+  rescue
+    _ -> false
   end
 
   @doc false

@@ -340,12 +340,13 @@ defmodule Mix.Tasks.SootSegments.InstallTest do
       assert Enum.any?(igniter.notices, &(&1 =~ "soot_segments installed"))
     end
 
-    test "mentions the gen_migrations follow-up" do
+    test "mentions the migrate follow-up and where segments are listed" do
       igniter =
         setup_project()
         |> Igniter.compose_task("soot_segments.install", [])
 
-      assert Enum.any?(igniter.notices, &(&1 =~ "soot_segments.gen_migrations"))
+      assert Enum.any?(igniter.notices, &(&1 =~ "mix soot_segments.migrate"))
+      assert Enum.any?(igniter.notices, &(&1 =~ "config :soot_segments, segments: [...]"))
     end
 
     test "notice mentions the generated AshPostgres-backed resources" do

@@ -96,21 +96,36 @@ defmodule SootSegments.MixTasksTest do
       end
     end
 
-    test "errors out without --segment" do
+    test "without --segment and with none configured, says where segments are listed" do
       out = Path.join(@tmp, "x.sql")
 
-      assert_raise Mix.Error, ~r/at least one --segment/, fn ->
+      assert_raise Mix.Error, ~r/config :soot_segments, segments: \[\.\.\.\]/, fn ->
         Mix.Tasks.SootSegments.GenMigrations.run(["--out", out])
       end
     end
 
-    test "errors out without --out" do
-      assert_raise Mix.Error, "--out is required", fn ->
+    test "without --segment it renders the configured segments" do
+      out = Path.join(@tmp, "configured.sql")
+      Application.put_env(:soot_segments, :segments, [SootSegments.Test.Fixtures.PowerDaily])
+      on_exit(fn -> Application.delete_env(:soot_segments, :segments) end)
+
+      Mix.Tasks.SootSegments.GenMigrations.run(["--out", out])
+
+      body = File.read!(out)
+      assert body =~ "CREATE TABLE IF NOT EXISTS segment_power_daily_v1"
+      refute body =~ "vibration"
+    end
+
+    test "--out defaults to priv/clickhouse/segments.sql" do
+      File.cd!(@tmp, fn ->
         Mix.Tasks.SootSegments.GenMigrations.run([
           "--segment",
           "SootSegments.Test.Fixtures.VibrationP95"
         ])
-      end
+
+        assert File.read!("priv/clickhouse/segments.sql") =~
+                 "CREATE TABLE IF NOT EXISTS segment_vibration_p95_v1"
+      end)
     end
 
     test "rejects a module that is not a segment" do
@@ -318,21 +333,24 @@ defmodule SootSegments.MixTasksTest do
       refute File.exists?(Path.join(@tmp, "x.sql"))
     end
 
-    test "errors out without --segment" do
+    test "errors out without --segment when there is not exactly one configured" do
       out = Path.join(@tmp, "x.sql")
 
-      assert_raise Mix.Error, "--segment is required", fn ->
+      assert_raise Mix.Error, "--segment <module> is required", fn ->
         Mix.Tasks.SootSegments.GenBackfill.run(["--out", out])
       end
     end
 
-    test "errors out without --out" do
-      assert_raise Mix.Error, "--out is required", fn ->
-        Mix.Tasks.SootSegments.GenBackfill.run([
-          "--segment",
-          "SootSegments.Test.Fixtures.VibrationP95"
-        ])
-      end
+    test "--segment defaults to the one configured segment, --out to a file named after it" do
+      Application.put_env(:soot_segments, :segments, [SootSegments.Test.Fixtures.VibrationP95])
+      on_exit(fn -> Application.delete_env(:soot_segments, :segments) end)
+
+      File.cd!(@tmp, fn ->
+        Mix.Tasks.SootSegments.GenBackfill.run([])
+
+        assert File.read!("priv/clickhouse/backfill_vibration_p95.sql") =~
+                 "INSERT INTO segment_vibration_p95_v1"
+      end)
     end
 
     test "raises a friendly error for an unknown segment module" do

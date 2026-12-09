@@ -2,15 +2,20 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
   @shortdoc "Render an INSERT INTO ... SELECT backfill statement for a segment"
 
   @moduledoc """
-  Render the statement that re-aggregates rows already in the source
-  table into the segment's current target table.
+  Render the statement that re-aggregates the rows of the source table
+  whose `ts` lies in a window into the segment's current target table.
 
       mix soot_segments.gen_backfill \\
-            --out priv/migrations/V0011__backfill_vibration_p95.sql \\
             --segment MyApp.Segments.VibrationP95 \\
-            --from 2026-01-01T00:00:00Z \\
-            [--until 2026-04-26T12:00:00Z] \\
+            --from 2026-01-01T00:00:00Z --until 2026-04-26T12:00:00Z \\
+            [--out priv/migrations/V0011__backfill_vibration_p95.sql] \\
             [--database iot] [--source-table telemetry_vibration]
+
+  This writes a file. `mix soot_segments.backfill` runs the same
+  statement in ClickHouse, and `mix soot_segments.migrate` backfills a
+  new segment by itself, bounded by what was in the source table when
+  its view was created rather than by time; prefer that for new
+  segments.
 
   The task registers the segment (`SootSegments.Registry.register/1`,
   through the configured `SegmentRow` / `SegmentVersion` resources) and
@@ -18,10 +23,12 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
 
   ## Options
 
-    * `--out` (required) — file to write.
-    * `--segment` (required) — the segment module.
+    * `--segment` — the segment module. May be left out when
+      `config :soot_segments, segments: [...]` lists exactly one.
+    * `--out` — file to write. Default
+      `priv/clickhouse/backfill_<segment name>.sql`.
     * `--from` — inclusive lower bound on the source `ts`, ISO 8601.
-      Without it the whole source table is read.
+      Without it the source is read from the beginning.
     * `--until` — exclusive upper bound on `ts`, ISO 8601. Defaults to
       the current version's `date_floor`, the moment that version was
       first registered.
@@ -29,22 +36,24 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
     * `--source-table` — source table, when it is not
       `telemetry_<source_stream>`.
 
-  ## Choosing `--until`
+  ## Choosing the window
 
-  The materialized view aggregates every row inserted after the view was
-  created. A backfill that also reads those rows counts them twice, so
-  the statement always carries an upper bound. The default, `date_floor`,
-  is never later than the view's creation, so it cannot double count;
-  rows whose `ts` falls between `date_floor` and the creation of the view
-  are in neither. Pass the view's creation time as `--until` to include
-  them.
+  The statement counts every source row in the window. The materialized
+  view counts every row inserted after it was created. A row that is in
+  both is counted twice, and the two do not line up by themselves: the
+  window is about a row's `ts`, the view about when it was inserted,
+  and a device that uploads a batch late inserts rows with an old `ts`.
+
+  The default `--until`, `date_floor`, is not later than the view's
+  creation. It keeps rows sampled after that out of the backfill, and
+  nothing else: rows sampled earlier and uploaded after the view was
+  created are counted twice, rows with a `ts` between `date_floor` and
+  the view's creation that were inserted before the view are left out.
+  `mix soot_segments.migrate` has neither problem.
 
   A `:paused` segment can be backfilled like any other (pass `--from`
   and `--until` around the pause to fill the gap it left once the
   segment is resumed). A `:retired` segment is refused.
-
-  Changing a segment definition never backfills by itself; running this
-  statement is an operator decision.
   """
 
   use Mix.Task
@@ -66,12 +75,12 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
     Mix.Task.run("app.start")
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
-    out = GenMigrations.required!(opts, :out)
-    module = opts |> GenMigrations.required!(:segment) |> GenMigrations.load_module!()
-    from = datetime!(opts, :from)
+    module = GenMigrations.one_segment!(opts)
+    from = GenMigrations.datetime!(opts, :from)
 
     %{segment: segment, version: version} = GenMigrations.register!(module)
-    until = datetime!(opts, :until) || version.date_floor
+    until = GenMigrations.datetime!(opts, :until) || version.date_floor
+    out = Keyword.get(opts, :out, "priv/clickhouse/backfill_#{segment.name}.sql")
 
     ddl_opts =
       opts
@@ -89,21 +98,5 @@ defmodule Mix.Tasks.SootSegments.GenBackfill do
     File.mkdir_p!(Path.dirname(out))
     File.write!(out, body)
     Mix.shell().info("wrote #{out}")
-  end
-
-  defp datetime!(opts, key) do
-    with value when is_binary(value) <- Keyword.get(opts, key),
-         {:ok, datetime, _offset} <- DateTime.from_iso8601(value) do
-      datetime
-    else
-      nil ->
-        nil
-
-      {:error, reason} ->
-        Mix.raise(
-          "--#{key} must be an ISO 8601 timestamp with an offset, " <>
-            "e.g. 2026-01-01T00:00:00Z (#{inspect(reason)})"
-        )
-    end
   end
 end

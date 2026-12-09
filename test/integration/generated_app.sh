@@ -84,6 +84,8 @@ grep -q "ash_domains: \[SegmentsHost.SootSegmentsResources\]" config/config.exs 
   fail "config does not register exactly the app-owned domain: $(grep ash_domains config/config.exs)"
 grep -q "SootSegments.Domain" config/config.exs &&
   fail "config registers the library's SootSegments.Domain"
+grep -q "segments: \[\]" config/config.exs ||
+  fail "config has no (empty) :segments list for mix soot_segments.migrate"
 grep -q "default_string_length_count: :codepoints" config/config.exs ||
   fail "installer did not set default_string_length_count"
 grep -q ":simple_sat" mix.exs || fail "installer did not add a SAT solver"

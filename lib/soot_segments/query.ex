@@ -9,7 +9,7 @@ defmodule SootSegments.Query do
       )
 
   Returns the SQL string. Running it is the caller's job (the `ch`
-  driver, ClickHouse HTTP, …); this library has no ClickHouse client.
+  driver, ClickHouse HTTP, …).
 
   The target table is read from the segment's registered `SegmentRow`,
   so the module must have been registered

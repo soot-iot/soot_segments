@@ -67,10 +67,18 @@ defmodule SootSegments.ClickHouse.DDL do
 
   Options are those of `create_view/2`, plus:
 
-    * `:until` — exclusive upper bound on `ts`. The materialized view
-      aggregates every row inserted after it was created, so a backfill
-      without an upper bound counts those rows a second time. Pass the
-      moment the view started collecting.
+    * `:until` — exclusive upper bound on `ts`.
+    * `:max_block` — only read source parts whose highest block number
+      is at most this. A `MergeTree` table numbers its parts in the
+      order they are committed, so this selects exactly the rows that
+      were in the table at one moment, whatever their `ts`. It is what
+      `SootSegments.ClickHouse.Migrator` bounds the backfill of a new
+      view with; see there for when that is exact.
+
+  The materialized view aggregates every row inserted after it was
+  created, so a backfill that also reads those rows counts them twice.
+  A `ts` bound only separates the two when rows arrive in `ts` order,
+  which batched device uploads do not.
   """
   @spec backfill_sql(module(), DateTime.t() | nil, keyword()) :: String.t()
   def backfill_sql(module, from \\ nil, opts \\ []) do
@@ -81,7 +89,8 @@ defmodule SootSegments.ClickHouse.DDL do
     window =
       [
         from && "ts >= " <> SQL.datetime64_literal(from),
-        opts[:until] && "ts < " <> SQL.datetime64_literal(opts[:until])
+        opts[:until] && "ts < " <> SQL.datetime64_literal(opts[:until]),
+        opts[:max_block] && "#{part_max_block()} <= #{opts[:max_block]}"
       ]
       |> Enum.filter(& &1)
 
@@ -111,8 +120,35 @@ defmodule SootSegments.ClickHouse.DDL do
 
     base
     |> append_ttl(ttl_from_retention(Info.retention(module)))
-    |> Kernel.<>(";")
+    |> Kernel.<>("\nSETTINGS #{dedup_setting()} = #{dedup_window()};")
   end
+
+  @doc """
+  The table setting that makes a non-replicated target table keep a
+  deduplication log, and the number of blocks it remembers.
+
+  `soot_telemetry` inserts every batch with an
+  `insert_deduplication_token` and
+  `deduplicate_blocks_in_dependent_materialized_views = 1`, so a batch
+  that is sent to ClickHouse a second time is dropped from the source
+  table. Without a log of its own the target table would still take the
+  view's rows for it, and the batch would be rolled up twice.
+  """
+  @spec dedup_setting() :: String.t()
+  def dedup_setting, do: "non_replicated_deduplication_window"
+
+  @doc "See `dedup_setting/0`."
+  @spec dedup_window() :: pos_integer()
+  def dedup_window, do: 10_000
+
+  @doc """
+  The expression that reads the highest block number of the part a
+  source row is stored in, from the part's name
+  (`<partition>_<min block>_<max block>_<level>`).
+  """
+  @spec part_max_block() :: String.t()
+  def part_max_block,
+    do: "toUInt64(splitByChar('_', substring(_part, length(_partition_id) + 2))[2])"
 
   @doc "Render `CREATE MATERIALIZED VIEW` for the segment."
   @spec create_mv(module(), String.t(), String.t(), String.t() | nil) :: String.t()

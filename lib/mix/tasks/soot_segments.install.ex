@@ -28,6 +28,9 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
       * points `config :soot_segments, segment_row:` /
         `segment_version:` at them, which is what the registry, the
         query helper and the mix tasks read;
+      * writes `config :soot_segments, segments: []`, the list of
+        segment modules `mix soot_segments.migrate` works on (an
+        existing list is kept);
       * generates `<App>.SootSegmentsResources`, a domain that lists the
         two modules. `mix ash.codegen` only writes migrations for
         resources a configured domain lists, and `SootSegments.Domain`
@@ -59,8 +62,9 @@ defmodule Mix.Tasks.SootSegments.Install.Docs do
 
     Running it again changes nothing and writes no migration. There is
     no router work: segments are server-side rollups. Afterwards run
-    `mix ash.setup`, declare segments, and render their ClickHouse DDL
-    with `mix soot_segments.gen_migrations`.
+    `mix ash.setup`, declare segments, list them under
+    `config :soot_segments, segments: [...]` (the installer writes the
+    empty list) and run `mix soot_segments.migrate`.
 
     Composed by `mix soot.install`; can also be run standalone.
 
@@ -130,6 +134,7 @@ if Code.ensure_loaded?(Igniter) do
       |> ensure_sat_solver()
       |> generate_consumer_resources()
       |> register_consumer_resources()
+      |> configure_segments()
       |> list_consumer_resources()
       |> note_next_steps()
     end
@@ -280,6 +285,13 @@ if Code.ensure_loaded?(Igniter) do
         [spec.config_key],
         module
       )
+    end
+
+    # `config :soot_segments, segments: []`: where the application
+    # lists its segment modules for `mix soot_segments.migrate`. An
+    # existing list is left alone.
+    defp configure_segments(igniter) do
+      Igniter.Project.Config.configure_new(igniter, "config.exs", :soot_segments, [:segments], [])
     end
 
     # Ash evaluates policies with a SAT solver and ships none. Without
@@ -470,9 +482,13 @@ if Code.ensure_loaded?(Igniter) do
 
       Next steps:
 
-        mix ash.setup                     # create the database, run the migration
-        mix soot_segments.gen_migrations  # emit ClickHouse MV migrations
-                                          # for any segments you declare
+        mix ash.setup              # create the database, run the migration
+        mix soot_segments.migrate  # create the declared segments in ClickHouse
+
+      Declare a segment (`use SootSegments.Segment.Definition`) and add
+      its module to `config :soot_segments, segments: [...]` in
+      config/config.exs; that list is what `mix soot_segments.migrate`
+      works on.
       """)
     end
   end

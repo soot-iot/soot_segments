@@ -86,6 +86,65 @@ defmodule SootSegments.Registry do
     end
   end
 
+  @typedoc """
+  What `register/1` would leave behind for a module, read without
+  writing anything.
+
+    * `:status` — the segment's stored status (`:active` when it has
+      never been registered);
+    * `:version` / `:target` — the version number and table the
+      definition as it is now maps to;
+    * `:registered?` — whether that version is stored as the current
+      one already;
+    * `:targets` — the tables of every stored version, oldest first.
+  """
+  @type preview :: %{
+          status: :active | :paused | :retired,
+          version: pos_integer(),
+          target: String.t(),
+          registered?: boolean(),
+          targets: [String.t()]
+        }
+
+  @doc """
+  What registering `module` would result in, without writing: see
+  `t:preview/0`. A retired segment is `{:ok, %{status: :retired, ...}}`
+  here (with `register/1` it is an error).
+  """
+  @spec preview(module()) :: {:ok, preview()} | {:error, term()}
+  def preview(module) when is_atom(module) do
+    name = Info.name(module)
+    fingerprint = Fingerprint.compute(module)
+
+    with {:ok, row} <- segment_module().get_by_name(name, read_opts()),
+         :ok <- SootSegments.Segment.SourceCheck.check_registered(module),
+         {:ok, versions} <- version_module().for_segment(name, opts()) do
+      versions = Enum.sort_by(versions, & &1.version)
+      targets = Enum.map(versions, & &1.materialized_target)
+      status = if row, do: row.status, else: :active
+      preview = %{status: status, targets: targets, registered?: false}
+
+      case Enum.find(versions, &(&1.fingerprint == fingerprint)) do
+        nil ->
+          number = next_version_number(versions)
+
+          {:ok,
+           Map.merge(preview, %{version: number, target: "#{Info.target(module)}_v#{number}"})}
+
+        %{status: :retired} when status != :retired ->
+          {:error, :cannot_reuse_retired_version}
+
+        version ->
+          {:ok,
+           Map.merge(preview, %{
+             version: version.version,
+             target: version.materialized_target,
+             registered?: version.status == :current
+           })}
+      end
+    end
+  end
+
   defp refuse_retired(name) do
     case segment_module().get_by_name(name, read_opts()) do
       {:ok, %{status: :retired}} -> {:error, :segment_retired}

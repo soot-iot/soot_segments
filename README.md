@@ -2,17 +2,26 @@
 
 Segments are rollups over telemetry streams: a Spark DSL declares one, a
 compiler turns it into a ClickHouse `AggregatingMergeTree` table plus a
-materialized view, a registry versions the definition, and helpers
-render the backfill and query SQL.
+materialized view, a registry versions the definition,
+`mix soot_segments.migrate` creates them in ClickHouse and rolls up the
+rows that were already there, and a helper renders the query SQL.
+
+```sh
+mix soot_segments.migrate            # create what is missing, backfill new segments
+mix soot_segments.migrate --dry-run  # print the SQL instead
+```
 
 Segments roll up [`soot_telemetry`](https://github.com/soot-iot/soot_telemetry)
-streams. The library does not depend on `soot_telemetry`, `soot_core`,
-`ash_pki` or a ClickHouse client: it needs the stream's name and stops
-at producing SQL. When the application does have `soot_telemetry`,
-segments are checked against the stream's declared fields (see
-"Checking against the source stream"). (`soot_telemetry` is a dev/test
-dependency here, for that check and the ClickHouse tests; `ash_pki` a
-dev/test one, for the credo check the soot-iot repos share.)
+streams. The library does not depend on `soot_telemetry`, `soot_core`
+or `ash_pki`: it needs the stream's name. When the application does
+have `soot_telemetry`, segments are checked against the stream's
+declared fields (see "Checking against the source stream") and the
+migration uses its ClickHouse connection. The ClickHouse client,
+[`ch`](https://hex.pm/packages/ch), is an optional dependency: rendering
+SQL needs none, applying it does (an application with `soot_telemetry`
+has it). (`soot_telemetry` is a dev/test dependency here, for the
+source check and the ClickHouse tests; `ash_pki` a dev/test one, for
+the credo check the soot-iot repos share.)
 Targets Elixir 1.20 / OTP 29 (`~> 1.18` in `mix.exs`).
 
 ## DSL
@@ -171,22 +180,28 @@ Registering an unchanged module is a no-op. A changed definition gets a
 new `:current` version and the previous one becomes `:deprecated`;
 registering a definition whose version is `:deprecated` promotes it back
 instead (rollback); a `:retired` version is refused. The registry only
-writes these rows. It never touches ClickHouse: tables and views of old
-versions stay, and keep collecting, until an operator drops them.
+writes these rows. It never touches ClickHouse.
 
-Nothing calls `register/1` for you except the two mix tasks below; call
-`SootSegments.Registry.register_all/1` at start-up if you use
-`SootSegments.Query` without a `target:`.
+`mix soot_segments.migrate` registers every listed segment before it
+looks at ClickHouse, so after a definition change the next run creates
+the `_v<n+1>` table and view and backfills them from the source. The
+table and view of the old version stay, and keep collecting, until you
+run `mix soot_segments.migrate --drop-old-views` (which drops the
+views; tables are never dropped by this library).
+
+Nothing else calls `register/1` for you; an application that uses
+`SootSegments.Query` without a `target:` and never runs the mix tasks
+against its database calls `SootSegments.Registry.register_all/1` at
+start-up.
 
 ### Pausing and retiring
 
 `SegmentRow.status` is `:active`, `:paused` or `:retired`, changed with
 the `pause`, `resume` and `retire` actions (admin or registry actor).
-The actions write the row; `mix soot_segments.gen_migrations` renders
-the ClickHouse statements that match the stored status, and you apply
-them like any other migration.
+The actions write the row; `mix soot_segments.migrate` then makes
+ClickHouse match the stored status.
 
-| Status | ClickHouse after the migration | `SootSegments.Query` | `Registry.register/1` |
+| Status | ClickHouse after `mix soot_segments.migrate` | `SootSegments.Query` | `Registry.register/1` |
 | --- | --- | --- | --- |
 | `:active` | table and view of the current version exist | returns SQL | registers |
 | `:paused` | current version's view dropped (`DROP VIEW IF EXISTS`), table kept | returns SQL; `Query.status/1` and `cinder/2` report `:paused` | registers, stays paused |
@@ -194,8 +209,8 @@ them like any other migration.
 
 `resume` only applies to a paused segment and re-creates the view.
 Rows inserted into the source while the view was gone are not rolled
-up; `mix soot_segments.gen_backfill --from … --until …` around the pause
-fills the gap. `:retired` is final: to reuse the name, destroy the row
+up; `mix soot_segments.backfill --from … --until …` around the pause
+fills the gap (by `ts`, see "Mix tasks"). `:retired` is final: to reuse the name, destroy the row
 and its versions.
 
 ### Resources and policies
@@ -269,43 +284,150 @@ everything else `:float`.
 
 ## Mix tasks
 
-```sh
-mix soot_segments.gen_migrations \
-      --out priv/migrations/V0010__segments.sql \
-      --segment MyApp.Segments.VibrationP95 \
-      [--segment ...] [--database iot] [--source-table telemetry_vibration]
+### Listing the segments
 
-mix soot_segments.gen_backfill \
-      --out priv/migrations/V0011__backfill_vibration_p95.sql \
-      --segment MyApp.Segments.VibrationP95 \
-      --from 2026-01-01T00:00:00Z \
-      [--until 2026-04-26T12:00:00Z] [--database iot] [--source-table ...]
+The tasks work on the modules listed in the application's config, the
+same way `soot_telemetry` lists its streams:
+
+```elixir
+config :soot_segments,
+  segments: [MyApp.Segments.VibrationP95, MyApp.Segments.PowerDaily]
 ```
 
-Both register their segments first, through the configured resources,
-and render SQL for the current version's table. What `gen_migrations`
-renders follows the segment's status (see "Pausing and retiring"): a
-paused segment gets its table and a `DROP VIEW`, a retired one only
-`DROP VIEW`s and is not registered; `gen_backfill` refuses a retired
-segment. With the ETS defaults
-the registry starts empty on every `mix` run, so everything renders as
-`_v1`; version numbers advance across runs once the resources are in
-Postgres.
+`mix soot_segments.install` writes the (empty) list; add a module when
+you add a segment. A segment module that is compiled into the project
+and missing from the list is pointed out by the tasks. `--segment
+MyApp.Segments.VibrationP95` (repeatable) names modules for one run
+instead.
 
-`gen_backfill` renders an `INSERT INTO <target> SELECT …` that
-re-aggregates rows already in the source table. A new version's view
-only sees rows inserted after the view was created, and nothing is ever
-backfilled implicitly. The statement always has an upper bound on `ts`,
-because rows the view has already aggregated would otherwise be counted
-twice: `--until` defaults to the version's `date_floor`. That is never
-later than the view's creation, so rows between the two are in neither;
-pass the view's creation time as `--until` to include them.
+### `mix soot_segments.migrate`
+
+```sh
+mix soot_segments.migrate [--dry-run] [--segment MODULE ...] [--no-backfill]
+                          [--drop-old-views] [--database NAME] [--source-table NAME]
+```
+
+Registers each segment, then compares with what exists in ClickHouse
+and does what is missing:
+
+| Segment | ClickHouse | Done | Reported as |
+| --- | --- | --- | --- |
+| active | no table for the current version | `CREATE TABLE`, `CREATE MATERIALIZED VIEW`, backfill | `created table and view over telemetry_x`, then the backfill line |
+| active | table, no view (resumed) | `CREATE MATERIALIZED VIEW` | `created the view over telemetry_x again` |
+| active | table and view | nothing | `up to date` |
+| paused | view | `DROP VIEW` (the table is created if missing) | `dropped the view; the segment is paused` |
+| retired | views of any version | `DROP VIEW` each | `dropped the views; the segment is retired` |
+
+It is safe to run any number of times. The source table has to exist
+(`mix soot_telemetry.migrate` creates a stream's); the task says so
+when it does not, and names the address it tried when ClickHouse does
+not answer. The connection is `config :soot_segments, clickhouse:
+[...]` (options of `Ch.start_link/1`) when set, otherwise the one
+`soot_telemetry` uses. In a release:
+`bin/my_app eval "SootSegments.ClickHouse.Migrator.migrate!()"`.
+
+#### The backfill, and when it is exact
+
+A materialized view sees the rows inserted after it exists. When the
+task creates a view together with its table (a new segment or a new
+version) it rolls up what the source held before, so the segment
+answers for all of the source: the sum over the segment equals the
+same aggregate over the source table.
+
+The backfill is bounded by the source table's parts, not by time. A
+time bound cannot be right for telemetry: devices upload batches of
+older samples, so rows with an early `ts` keep arriving after the view
+exists, and any `ts < T` cut either counts them twice or leaves them
+out. Instead the task reads the highest block number of the source,
+creates the view, waits for the inserts that began earlier to finish,
+and checks that the number did not move. Then every part up to that
+number predates the view, every later one went through it, and
+`INSERT INTO <target> SELECT … WHERE <the part's block number> <= N`
+covers exactly the rest. If rows were inserted during that moment, the
+view is dropped again and the step repeated (five times at most).
+
+The task prints one of:
+
+* `backfilled the N rows that were in telemetry_x before the view
+  (exact: every source row is rolled up once)`.
+* `backfilled N rows from telemetry_x, NOT known to be exact: …` with
+  the reason and a bound. This happens when inserts overlapped the
+  creation of the view on every attempt (a table that is written to
+  without pause): the rows inserted in that window whose `INSERT` began
+  before the view existed are missing; the message gives the size of
+  the window. No row is counted twice.
+* `not backfilled: telemetry_x is a <engine> table …` when the source
+  is not a non-replicated `MergeTree` table. Replicated and shared
+  engines hand out block numbers before a part is committed, so the
+  boundary is not safe there; the view is created and
+  `mix soot_segments.backfill` is left to you.
+
+Not covered by an exact backfill, and not detectable:
+
+* A batch that `soot_telemetry` sent to ClickHouse before the view
+  existed and sends again after (its first insert succeeded but the
+  backend did not get to record it). The source table drops the second
+  copy by its deduplication token; the view still rolls it up. That
+  batch is counted twice. When both inserts happen after the view
+  exists, the target table's own deduplication log drops the second
+  one (target tables are created with
+  `non_replicated_deduplication_window`, and `soot_telemetry` inserts
+  with `deduplicate_blocks_in_dependent_materialized_views = 1`).
+* Inserts the task cannot see: it reads `system.processes` on the one
+  server it is connected to, as its own user (use the writer's user,
+  or one with `SHOW PROCESSLIST`).
+
+`--no-backfill` creates the view only. A view that is created again
+for an existing table (a resumed segment) is never backfilled
+automatically: the rows from the pause are merged into parts with
+older ones by then.
+
+### `mix soot_segments.backfill`
+
+```sh
+mix soot_segments.backfill --segment MyApp.Segments.VibrationP95 \
+      --from 2026-04-01T00:00:00Z --until 2026-04-02T06:30:00Z [--dry-run]
+```
+
+Rolls up the source rows whose `ts` is in the window, in ClickHouse.
+For the window a view did not cover: a pause, or the history of a
+segment created with `--no-backfill`. It counts every row in the
+window whether or not the view has seen it, so the window is yours to
+get right, and it is only as exact as "rows arrive in `ts` order" is
+true for the stream. `--until` is required.
+
+### `mix soot_segments.gen_migrations` and `gen_backfill`
+
+For deployments that apply SQL files with their own tooling:
+
+```sh
+mix soot_segments.gen_migrations [--out priv/clickhouse/segments.sql] \
+      [--segment MODULE ...] [--database iot] [--source-table telemetry_vibration]
+
+mix soot_segments.gen_backfill --segment MyApp.Segments.VibrationP95 \
+      --from 2026-01-01T00:00:00Z [--until 2026-04-26T12:00:00Z] \
+      [--out priv/clickhouse/backfill_vibration_p95.sql]
+```
+
+They register the segments and write the same statements
+`mix soot_segments.migrate` runs, following the segment's status, to a
+file. `gen_backfill` writes the `ts`-window statement; its `--until`
+defaults to the version's `date_floor` (when it was registered). A
+file cannot carry the part boundary `migrate` uses, so a segment
+created from files has the gap or the overlap described in
+`mix help soot_segments.gen_backfill`.
+
+With the ETS default resources the registry starts empty on every
+`mix` run, so everything is `_v1`; version numbers advance across runs
+once the resources are in Postgres (`mix soot_segments.install`).
 
 ## Out of scope
 
-* A ClickHouse client and a migration runner. The mix tasks write SQL
-  files; applying them, and dropping the tables of old versions, is up
-  to the operator.
+* Dropping tables. `mix soot_segments.migrate` creates tables and
+  creates and drops views; the tables of old versions and of retired
+  segments stay until you drop them.
+* Replicated or clustered ClickHouse: no `ON CLUSTER`, and no automatic
+  backfill there (see above).
 * Checking a segment against a source that is not a `soot_telemetry`
   stream known to the application (and anything inside `raw_where`):
   whether the table and its columns exist is then only found out when
@@ -326,7 +448,11 @@ SOOT_SEGMENTS_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 ```
 
 The tests tagged `:clickhouse`
-(`test/soot_segments/clickhouse/integration_test.exs`) create and drop
+(`test/soot_segments/clickhouse/integration_test.exs` for the generated
+SQL, `migrator_test.exs` for `mix soot_segments.migrate`: totals of a
+segment against a direct aggregate of its source, for rows from before
+and after the view, late uploads, inserts racing the creation of the
+view, retried batches) create and drop
 databases, so they run only when `SOOT_SEGMENTS_TEST_CLICKHOUSE_URL`
 names the server to use; there is no default URL, and without the
 variable `mix test` says that it skips them. CI sets it. They create the source tables with `soot_telemetry`'s DDL

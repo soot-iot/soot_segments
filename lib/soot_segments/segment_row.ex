@@ -13,12 +13,11 @@ defmodule SootSegments.SegmentRow do
   ## Status
 
   `status` starts as `:active` and is changed with the `pause`, `resume`
-  and `retire` actions. The actions only write the row: this library has
-  no ClickHouse client, so the matching statements come from
-  `mix soot_segments.gen_migrations`, which renders them from the stored
-  status, and an operator applies them.
+  and `retire` actions. The actions only write the row;
+  `mix soot_segments.migrate` then creates or drops the views to match
+  the stored status.
 
-  | Status | Set by | ClickHouse (after `gen_migrations` is applied) | `SootSegments.Query` | `SootSegments.Registry.register/1` |
+  | Status | Set by | ClickHouse (after `mix soot_segments.migrate`) | `SootSegments.Query` | `SootSegments.Registry.register/1` |
   | --- | --- | --- | --- | --- |
   | `:active` | `resume` (from `:paused`) | table and view of the current version exist | returns SQL | registers |
   | `:paused` | `pause` (from `:active`) | current version's view dropped, table kept | returns SQL; `status/1` and `cinder/2` report `:paused` | registers; stays paused |
@@ -29,7 +28,7 @@ defmodule SootSegments.SegmentRow do
   the segment afresh.
 
   Rows inserted into the source stream while a segment is paused are not
-  rolled up when it resumes; `mix soot_segments.gen_backfill` with
+  rolled up when it resumes; `mix soot_segments.backfill` with
   `--from` / `--until` around the pause fills the gap.
 
   The schema is provided by the `SootSegments.Resource.SegmentRow`

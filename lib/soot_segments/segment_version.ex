@@ -11,9 +11,10 @@ defmodule SootSegments.SegmentVersion do
 
   `date_floor` is the moment the version was first registered. The
   version's materialized view cannot hold anything older than its own
-  creation, which is later still; history is only filled in when an
-  operator runs the statement from `mix soot_segments.gen_backfill`,
-  which uses `date_floor` as its default upper bound.
+  creation, which is later still; `mix soot_segments.migrate` rolls the
+  older rows of the source up when it creates the view.
+  `mix soot_segments.gen_backfill` uses `date_floor` as its default
+  upper bound.
 
   `materialized_target` is the version's table,
   `<target>_v<version>`.
