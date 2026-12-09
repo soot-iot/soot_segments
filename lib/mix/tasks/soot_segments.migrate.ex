@@ -75,7 +75,7 @@ defmodule Mix.Tasks.SootSegments.Migrate do
 
   @impl Mix.Task
   def run(args) do
-    Mix.Task.run("app.start")
+    GenMigrations.start_app!()
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
     segments = GenMigrations.segments!(opts)

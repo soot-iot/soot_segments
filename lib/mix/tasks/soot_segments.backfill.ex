@@ -50,7 +50,7 @@ defmodule Mix.Tasks.SootSegments.Backfill do
 
   @impl Mix.Task
   def run(args) do
-    Mix.Task.run("app.start")
+    GenMigrations.start_app!()
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
     module = GenMigrations.one_segment!(opts)

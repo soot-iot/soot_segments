@@ -69,7 +69,7 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
 
   @impl Mix.Task
   def run(args) do
-    Mix.Task.run("app.start")
+    start_app!()
     {opts, _} = OptionParser.parse!(args, strict: @switches)
 
     out = Keyword.get(opts, :out, "priv/clickhouse/segments.sql")
@@ -131,6 +131,24 @@ defmodule Mix.Tasks.SootSegments.GenMigrations do
   end
 
   # ─── shared by the soot_segments tasks ─────────────────────────────────
+
+  @doc false
+  # Starts the application (the registry needs its resources' data
+  # layer). The application's own log is limited to warnings meanwhile:
+  # at the `:debug` level of a development environment every registry
+  # query would be printed between the lines of the task.
+  @spec start_app!() :: :ok
+  def start_app! do
+    Mix.Task.run("app.config")
+
+    if Logger.compare_levels(Application.get_env(:logger, :level, :debug), :warning) == :lt do
+      Application.put_env(:logger, :level, :warning)
+      Logger.configure(level: :warning)
+    end
+
+    Mix.Task.run("app.start")
+    :ok
+  end
 
   @doc false
   # The modules named with --segment, or the configured ones.
